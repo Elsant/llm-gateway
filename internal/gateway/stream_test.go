@@ -19,12 +19,35 @@ func (f fakeProvider) Complete(context.Context, Request) (Response, error) {
 	return Response{Text: f.text}, f.err
 }
 
-func collect(ch <-chan string) []string {
+// streamingProvider implements Streamer by sending its chunks as given.
+type streamingProvider struct {
+	fakeProvider
+	chunks []Chunk
+}
+
+func (s streamingProvider) Stream(ctx context.Context, _ Request) (<-chan Chunk, error) {
+	out := make(chan Chunk)
+	go func() {
+		defer close(out)
+		for _, c := range s.chunks {
+			if !Send(ctx, out, c) {
+				return
+			}
+		}
+	}()
+	return out, nil
+}
+
+// collect reads ch to the end and returns the texts and the final error.
+func collect(ch <-chan Chunk) ([]string, error) {
 	var got []string
-	for chunk := range ch { // ends when the sender closes the channel
-		got = append(got, chunk)
+	for c := range ch { // ends when the sender closes the channel
+		if c.Err != nil {
+			return got, c.Err
+		}
+		got = append(got, c.Text)
 	}
-	return got
+	return got, nil
 }
 
 func TestSplitWords(t *testing.T) {
@@ -53,20 +76,40 @@ func TestSplitWords(t *testing.T) {
 	}
 }
 
-func TestStreamWords(t *testing.T) {
-	ch, err := StreamWords(context.Background(), fakeProvider{text: "Go has channels"}, Request{})
+func TestStream_FallbackSplitsWords(t *testing.T) {
+	ch, err := Stream(context.Background(), fakeProvider{text: "Go has channels"}, Request{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"Go ", "has ", "channels"}
-	if got := collect(ch); !slices.Equal(got, want) {
-		t.Errorf("got %q, want %q", got, want)
+	got, err := collect(ch)
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("got %q, %v; want %q, nil", got, err, want)
 	}
 }
 
-func TestStreamWords_CompleteError(t *testing.T) {
+func TestStream_UsesStreamer(t *testing.T) {
+	boom := errors.New("connection reset")
+	p := streamingProvider{
+		fakeProvider: fakeProvider{text: "Complete must not be called"},
+		chunks:       []Chunk{{Text: "to"}, {Text: "ken"}, {Err: boom}},
+	}
+	ch, err := Stream(context.Background(), p, Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := collect(ch)
+	if want := []string{"to", "ken"}; !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if !errors.Is(err, boom) {
+		t.Errorf("err = %v, want %v", err, boom)
+	}
+}
+
+func TestStream_CompleteError(t *testing.T) {
 	boom := errors.New("boom")
-	ch, err := StreamWords(context.Background(), fakeProvider{err: boom}, Request{})
+	ch, err := Stream(context.Background(), fakeProvider{err: boom}, Request{})
 	if !errors.Is(err, boom) {
 		t.Errorf("err = %v, want %v", err, boom)
 	}
@@ -75,9 +118,9 @@ func TestStreamWords_CompleteError(t *testing.T) {
 	}
 }
 
-func TestStreamWords_CancelStopsSender(t *testing.T) {
+func TestStream_CancelStopsSender(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	ch, err := StreamWords(ctx, fakeProvider{text: strings.Repeat("word ", 1000)}, Request{})
+	ch, err := Stream(ctx, fakeProvider{text: strings.Repeat("word ", 1000)}, Request{})
 	if err != nil {
 		t.Fatal(err)
 	}

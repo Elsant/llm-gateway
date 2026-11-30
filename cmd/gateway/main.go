@@ -90,18 +90,23 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 
 // stream prints the response chunk by chunk as it arrives on the channel.
 func stream(ctx context.Context, provider gateway.Provider, cfg config.Config, stdout, stderr io.Writer) int {
-	chunks, err := gateway.StreamWords(ctx, provider, newRequest(cfg))
+	chunks, err := gateway.Stream(ctx, provider, newRequest(cfg))
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", describeError(err))
 		return exitError
 	}
 	for chunk := range chunks {
-		fmt.Fprint(stdout, chunk)
+		if chunk.Err != nil {
+			fmt.Fprintln(stdout) // end the partial line before the error
+			fmt.Fprintln(stderr, "error:", describeError(chunk.Err))
+			return exitError
+		}
+		fmt.Fprint(stdout, chunk.Text)
 	}
 	fmt.Fprintln(stdout)
 
-	// The channel is also closed when ctx is canceled: tell that apart from
-	// a normal end of the response.
+	// The producer closes the channel without an error chunk when ctx is
+	// done (nobody would read it), so check ctx after the loop.
 	if err := ctx.Err(); err != nil {
 		fmt.Fprintln(stderr, "error:", describeError(err))
 		return exitError
@@ -109,8 +114,6 @@ func stream(ctx context.Context, provider gateway.Provider, cfg config.Config, s
 	return exitOK
 }
 
-// errNoAPIKey is returned by newProvider when the anthropic provider is
-// selected but no API key is configured.
 var errNoAPIKey = errors.New(config.EnvAnthropicAPIKey + " is not set")
 
 // newProvider returns the provider selected by -provider.

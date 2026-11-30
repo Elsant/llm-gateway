@@ -26,7 +26,8 @@ const (
 	// timeout by default, so without it a stuck connection hangs forever.
 	// A non-streaming request with max_tokens=16000 can legitimately take
 	// minutes, so this is generous; callers that need a tighter limit pass a
-	// ctx with a deadline to Complete.
+	// ctx with a deadline to Complete. For Stream it covers reading the whole
+	// body too, so it is also the longest a single stream can last.
 	defaultTimeout = 10 * time.Minute
 
 	// maxErrorBody caps how much of a non-2xx response body is read into the
@@ -84,9 +85,7 @@ func (c *Client) complete(ctx context.Context, req gateway.Request) (gateway.Res
 	if err != nil {
 		return gateway.Response{}, fmt.Errorf("new request: %w", err)
 	}
-	httpReq.Header.Set("X-Api-Key", c.apiKey)
-	httpReq.Header.Set("Anthropic-Version", anthropicVersion)
-	httpReq.Header.Set("Content-Type", "application/json")
+	c.setHeaders(httpReq)
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
@@ -102,6 +101,13 @@ func (c *Client) complete(ctx context.Context, req gateway.Request) (gateway.Res
 	}
 
 	return decodeResponse(resp.Body)
+}
+
+// setHeaders sets the headers every Messages API request needs.
+func (c *Client) setHeaders(r *http.Request) {
+	r.Header.Set("X-Api-Key", c.apiKey)
+	r.Header.Set("Anthropic-Version", anthropicVersion)
+	r.Header.Set("Content-Type", "application/json")
 }
 
 // decodeResponse parses a successful Messages API response body.

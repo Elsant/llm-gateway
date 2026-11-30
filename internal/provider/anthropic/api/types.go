@@ -98,3 +98,36 @@ type Usage struct {
 	InputTokens  int `json:"input_tokens"`
 	OutputTokens int `json:"output_tokens"`
 }
+
+// StreamEvent is the JSON payload of one server-sent event of a streamed
+// response (stream: true). Its Type repeats the SSE "event:" name:
+//
+//	message_start, content_block_start, content_block_delta,
+//	content_block_stop, message_delta, message_stop, ping, error
+//
+// Only the fields the gateway reads are modeled.
+type StreamEvent struct {
+	Type string `json:"type"`
+
+	// Delta is set on content_block_delta (Type "text_delta" carries Text)
+	// and on message_delta (carries StopReason).
+	Delta *StreamDelta `json:"delta,omitempty"`
+
+	// Error is set on an "error" event: the API failed after the 200 status
+	// line was already sent, e.g. overloaded_error mid-stream.
+	Error *ErrorDetail `json:"error,omitempty"`
+}
+
+// StreamDelta is the "delta" object of content_block_delta and
+// message_delta events.
+type StreamDelta struct {
+	Type       string `json:"type,omitempty"` // "text_delta", "input_json_delta", ...
+	Text       string `json:"text,omitempty"`
+	StopReason string `json:"stop_reason,omitempty"`
+}
+
+// ErrorDetail is the inner "error" object of an API error.
+type ErrorDetail struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+}

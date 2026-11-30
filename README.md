@@ -64,7 +64,7 @@ gateway [flags] "<prompt>"
 | `-model`      | `claude-opus-5-5` | Claude model ID                     |
 | `-max-tokens` | `1024`            | maximum number of tokens to generate |
 | `-system`     | empty (none)      | system prompt                       |
-| `-stream`     | `false`           | print the response word by word (fake stream for now) |
+| `-stream`     | `false`           | print tokens as they arrive (SSE; word by word for providers without streaming) |
 | `-timeout`    | `0` (no limit)    | give up after this long, e.g. `30s`, `2m` |
 
 Flags go before the prompt:

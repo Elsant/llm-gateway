@@ -351,3 +351,50 @@ A crawler with bounded parallelism on `errgroup.WithContext` + `SetLimit`.
 `cancel` from `WithContext`, and for `SetLimit` a buffered channel used as a
 semaphore (`sem <- token{}` to acquire, `<-sem` to release). `TryGo` is the
 same send in a `select` with `default`.
+
+## Day 19: real streaming (SSE) over channels
+
+### Project: `gateway.Stream` + `anthropic.Client.Stream`
+`-stream` now prints tokens as the model generates them.
+
+- **`Chunk{Text, Err}`** replaces `chan string`. Day 16 already noted that
+  errors *during* a stream need a place to go: a dropped connection or an
+  `overloaded_error` event arrives after the 200 status. A chunk with `Err`
+  is the last one. Errors *before* the first byte (401, 429, bad request) are
+  still returned directly from `Stream`, so the caller handles them exactly
+  like `Complete` errors.
+- **`gateway.Streamer` is optional.** `gateway.Stream(ctx, p, req)` type-asserts
+  `p.(Streamer)` and falls back to `Complete` + word splitting (echo, and any
+  future provider without streaming). Small interfaces + an optional upgrade
+  check, the same shape as `io.WriterTo` / `io.ReaderFrom` in `io.Copy`.
+- **`gateway.Send(ctx, out, c) bool`**: the one place that sends a chunk.
+  `ctx` is checked first, then `select { out <- c; <-ctx.Done() }`. Every
+  producer uses it, so none can block forever on a reader that left.
+- **SSE parser** (`readEvents`): `bufio.Scanner` with a 1 MB line cap,
+  `data:` lines joined with `\n`, a blank line ends an event, `event:` and
+  comment lines ignored (the JSON `type` repeats the event name). `ScanLines`
+  drops the `\r` of CRLF by itself.
+- **Only `text_delta` is printed.** `ping`, `message_start`,
+  `content_block_*`, `message_delta`, unknown future events and unparsable
+  payloads are skipped rather than failing the stream.
+- **Mid-stream `error` events keep their meaning:** the status is inferred
+  from `error.type` (`rate_limit_error` → 429, `overloaded_error` → 529), so
+  `errors.Is(err, gateway.ErrRateLimited)` works for streams too.
+- **No `message_stop` before EOF = error** (`errUnexpectedEnd`). Otherwise a
+  cut connection would look like a short, complete answer.
+- Cancel: the request carries `ctx`, so cancelling it makes the pending body
+  read fail; the producer sees `ctx.Err() != nil`, sends nothing more and
+  closes the channel. The CLI checks `ctx.Err()` after the loop.
+
+### Goroutine leaks: `goleak`
+- `internal/gateway` runs `goleak.VerifyTestMain(m)`: the package fails if
+  any test leaves a goroutine behind.
+- `TestStream_CancelStopsProducer` calls `goleak.VerifyNone(t)` in a cleanup
+  registered *first* (cleanups run LIFO), so it runs after the test server
+  and the client's idle keep-alive connections are closed. Without
+  `CloseIdleConnections` goleak reports `net/http.(*persistConn).readLoop`:
+  not a leak, just the connection pool.
+- What leaks look like in practice: a goroutine blocked on a send nobody
+  receives, on a receive from a channel nobody closes, or on a read from a
+  body nobody closes. All three are covered here by ctx + `Send` + closing
+  the body in the producer.

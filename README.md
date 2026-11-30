@@ -24,7 +24,7 @@ others later) and handles the things every team ends up rebuilding:
 
 - [x] Week 1: Go module, CLI client for the Claude API on plain `net/http`
 - [x] Week 2: `Provider` interface, typed errors, table-driven tests, CI
-- [ ] Week 3: concurrency: hedged requests, cancellation, streaming, rate limiting
+- [x] Week 3: concurrency: hedged requests, cancellation, streaming, rate limiting
 - [ ] Week 4: HTTP server, Postgres, API keys, request log
 - [ ] Week 5: logs, metrics, tracing, graceful shutdown, Docker
 - [ ] Week 6: benchmarks, profiling, performance work
@@ -98,10 +98,12 @@ internal/provider/anthropic/     Anthropic client implementing gateway.Provider
 internal/provider/anthropic/api/ Messages API wire types
 internal/provider/echo/          fake provider that echoes the prompt (tests, -provider=echo)
 internal/hedge/                  hedged requests: a Provider that races several providers, first success wins
+internal/ratelimit/              per-client token-bucket rate limiting, Provider middleware
 internal/usage/                  per-client request and token counter, safe for concurrent use
 examples/fetchall/                learning experiment: concurrent fetch with goroutines + WaitGroup
 examples/channels/               learning experiment: nil/open/closed channel behavior as tests
 examples/crawler/                learning experiment: bounded-parallelism crawler on errgroup + context
+examples/workerpool/             learning experiment: worker pool with graceful shutdown
 ```
 
 `internal/gateway` is the consumer-side contract; everything under

@@ -441,3 +441,95 @@ Latency of a remote call has a long tail: most requests are fast, a few are
 very slow (GC pause, cold cache, overloaded node). Sending a backup after
 the p95 latency costs ~5% extra requests and cuts the tail dramatically,
 because two independent slow responses in a row are rare.
+
+## Day 21: rate limiting, worker pool, week 3 wrap-up
+
+### Project: `internal/ratelimit`
+A token bucket written from scratch, then per-client limiting on top.
+
+- **`Bucket`**: capacity `burst`, refilled at `rate` tokens/s. **No refill
+  goroutine:** each call adds `rate × elapsed` since the last call
+  (capped at burst). Nothing to start, stop or leak.
+- **`Allow()`** never blocks: the caller turns `false` into a 429.
+- **`Wait(ctx)`** reserves the token up front (`tokens` may go negative),
+  then sleeps `-tokens / rate`. Waiters are served in arrival order instead
+  of all waking up to race for each refilled token. On cancel the
+  reservation is given back. If ctx's deadline comes before the token
+  would, `Wait` refuses at once (`ErrWouldExceedDeadline`) instead of
+  sleeping just to fail.
+- **`Limiter`**: `map[client]*Bucket` behind a mutex held only for the
+  lookup; each bucket has its own lock, so one throttled client doesn't
+  slow down the others. Buckets are never evicted: fine for API keys,
+  not for IPs.
+- **`Provider`** wraps any `gateway.Provider`: reads the client from ctx and
+  rejects with an error matching `gateway.ErrRateLimited` (so the CLI and,
+  later, the HTTP layer map it to "429, retry later"). It rejects rather
+  than waits: a server should answer fast, not hold connections.
+- **Client ID through `context.WithValue`** with an unexported key type
+  (`type clientKey struct{}`): no other package can collide with the key.
+  Request-scoped values only (client ID, request ID, trace), never optional
+  parameters. Wired into real requests in week 4, with API keys.
+- Tests use an injected clock (`now func() time.Time`) for exact refill
+  arithmetic; `-race` + 200 concurrent `Allow` on a frozen clock must give
+  exactly `burst` successes.
+
+### Reading: `golang.org/x/time/rate` vs mine
+Same core (lazy refill, reservations, deadline check). What it adds:
+`Reserve()` returning a `Reservation` you can `Cancel()`, `AllowN/WaitN`,
+changing the limit at runtime (`SetLimit`, `SetBurst`), `Inf` limit, and
+careful handling of reservations returned out of order. For production
+code, use it; writing one was for understanding.
+
+### Exercise: `examples/workerpool`
+Fixed workers, a bounded queue, graceful shutdown with the
+`http.Server.Shutdown` contract:
+- `Submit` blocks while the queue is full; respects its ctx.
+- `Shutdown(ctx)`: stop accepting, let queued and running jobs finish; if
+  ctx expires, cancel the jobs' context and **still wait** for workers to
+  return, so no goroutine outlives `Shutdown` (goleak checks it).
+- **The send-on-closed-channel trap:** "if !closed { jobs <- job }" races
+  with `close(jobs)` and can panic. Fix: `Submit` holds an `RWMutex` read
+  lock around check + send, `Shutdown` takes the write lock to set
+  `closed` and close the channel. Read lock = many submitters at once.
+  `TestPool_ConcurrentSubmitAndShutdown` hammers exactly this.
+- The pool keeps a `context.Context` in a struct: normally a smell, here it
+  is the pool's own lifetime, and `cancel` is how a forced shutdown reaches
+  running jobs.
+
+### Deadlock experiment
+Global deadlock (main waits on a channel, the only other goroutine waits on
+a mutex main holds):
+
+    fatal error: all goroutines are asleep - deadlock!
+    goroutine 1 [chan receive]: main.main() ... main.go:16
+    goroutine 5 [sync.Mutex.Lock]: ...
+
+Partial deadlock (one goroutine blocked on a send nobody receives, main
+keeps going): **no error at all**, the program prints
+`goroutines: 2` and exits 0. The runtime only detects the case where
+*every* goroutine is blocked; in a server something is always running (the
+listener, timers), so real deadlocks look like leaks: rising goroutine
+count, stuck requests. Tools: goleak in tests, `pprof` goroutine profiles
+(week 6), `SIGQUIT` / `GOTRACEBACK=all` for a dump of every stack.
+
+## Week 3 (days 15-21): what landed
+
+- `-timeout` and Ctrl+C both cancel through one `context` chain.
+- Real SSE streaming from Anthropic over `<-chan gateway.Chunk`, with
+  mid-stream errors; providers without streaming fall back automatically.
+- Hedged requests (`internal/hedge`): staggered backups, first success
+  wins, losers canceled, buffered results so nothing leaks.
+- Per-client token-bucket rate limiting (`internal/ratelimit`), ready for
+  week 4's API keys. Usage counter (`internal/usage`) from day 17.
+- Experiments: `fetchall` (WaitGroup), `channels` (edge-case table),
+  `crawler` (errgroup + SetLimit), `workerpool` (graceful shutdown).
+- Every test runs with `-race`; goleak guards `gateway`, `hedge`,
+  `ratelimit`, `workerpool` and the Anthropic stream cancel path.
+
+Checkpoint (from the 8-week plan), to tick off honestly by hand:
+- [ ] Write a worker pool with graceful shutdown in 15 minutes without
+  hints (reference solution: `examples/workerpool`).
+- [ ] Explain writing to a closed channel and reading from a nil channel
+  (table in day 16).
+- [ ] Find a goroutine leak in someone else's code (day 19 and 20 list the
+  three usual shapes).

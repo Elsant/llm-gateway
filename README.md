@@ -61,17 +61,21 @@ gateway [flags] "<prompt>"
 
 | Flag          | Default           | Description                         |
 |---------------|-------------------|-------------------------------------|
+| `-provider`   | `anthropic`       | `anthropic` or `echo`; a comma-separated list hedges across them |
 | `-model`      | `claude-opus-5-5` | Claude model ID                     |
 | `-max-tokens` | `1024`            | maximum number of tokens to generate |
 | `-system`     | empty (none)      | system prompt                       |
 | `-stream`     | `false`           | print tokens as they arrive (SSE; word by word for providers without streaming) |
 | `-timeout`    | `0` (no limit)    | give up after this long, e.g. `30s`, `2m` |
+| `-hedge-delay` | `2s`             | with several providers: start the next one after this long without an answer (`0` = all at once) |
 
 Flags go before the prompt:
 
 ```bash
 gateway "What is a goroutine?"
 gateway -model claude-haiku-5-5 -max-tokens 256 -system "Answer in one sentence." "What is a goroutine?"
+gateway -stream -timeout 1m "Explain channels"
+gateway -provider anthropic,echo -hedge-delay 2s "What is a goroutine?"   # hedged request
 ```
 
 Errors go to stderr with exit code 1:
@@ -93,6 +97,7 @@ internal/gateway/                Provider interface, Request/Response, APIError 
 internal/provider/anthropic/     Anthropic client implementing gateway.Provider
 internal/provider/anthropic/api/ Messages API wire types
 internal/provider/echo/          fake provider that echoes the prompt (tests, -provider=echo)
+internal/hedge/                  hedged requests: a Provider that races several providers, first success wins
 internal/usage/                  per-client request and token counter, safe for concurrent use
 examples/fetchall/                learning experiment: concurrent fetch with goroutines + WaitGroup
 examples/channels/               learning experiment: nil/open/closed channel behavior as tests

@@ -9,6 +9,7 @@ import (
 
 	"github.com/elsant/llm-gateway/internal/config"
 	"github.com/elsant/llm-gateway/internal/gateway"
+	"github.com/elsant/llm-gateway/internal/hedge"
 )
 
 func TestDescribeError(t *testing.T) {
@@ -67,14 +68,18 @@ func TestDescribeError(t *testing.T) {
 
 func TestNewProvider(t *testing.T) {
 	tests := []struct {
-		name    string
-		cfg     config.Config
-		wantErr string // empty = success
+		name      string
+		cfg       config.Config
+		wantErr   string // empty = success
+		wantHedge bool
 	}{
-		{"anthropic with key", config.Config{Provider: "anthropic", AnthropicAPIKey: "sk-test"}, ""},
-		{"anthropic without key", config.Config{Provider: "anthropic"}, "ANTHROPIC_API_KEY is not set"},
-		{"echo needs no key", config.Config{Provider: "echo"}, ""},
-		{"unknown provider", config.Config{Provider: "openai"}, `unknown -provider "openai"`},
+		{"anthropic with key", config.Config{Providers: []string{"anthropic"}, AnthropicAPIKey: "sk-test"}, "", false},
+		{"anthropic without key", config.Config{Providers: []string{"anthropic"}}, "ANTHROPIC_API_KEY is not set", false},
+		{"echo needs no key", config.Config{Providers: []string{"echo"}}, "", false},
+		{"unknown provider", config.Config{Providers: []string{"openai"}}, `unknown -provider "openai"`, false},
+		{"several providers are hedged", config.Config{Providers: []string{"anthropic", "echo"}, AnthropicAPIKey: "sk-test"}, "", true},
+		{"one bad name fails the list", config.Config{Providers: []string{"echo", "openai"}}, `unknown -provider "openai"`, false},
+		{"no providers", config.Config{}, "no -provider given", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -82,6 +87,9 @@ func TestNewProvider(t *testing.T) {
 			if tt.wantErr == "" {
 				if err != nil || p == nil {
 					t.Fatalf("got (%v, %v), want a provider", p, err)
+				}
+				if _, isHedge := p.(*hedge.Provider); isHedge != tt.wantHedge {
+					t.Errorf("provider = %T, want hedge: %v", p, tt.wantHedge)
 				}
 				return
 			}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"flag"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -26,24 +27,32 @@ func TestLoad(t *testing.T) {
 			name: "defaults",
 			args: []string{"hello"},
 			want: Config{
-				Provider: DefaultProvider, Model: DefaultModel, MaxTokens: DefaultMaxTokens,
-				Prompt: "hello", AnthropicAPIKey: "sk-test",
+				Providers: []string{DefaultProvider}, HedgeDelay: DefaultHedgeDelay, Model: DefaultModel,
+				MaxTokens: DefaultMaxTokens, Prompt: "hello", AnthropicAPIKey: "sk-test",
 			},
 		},
 		{
 			name: "all flags",
-			args: []string{"-provider", "echo", "-model", "claude-haiku-5-5", "-max-tokens", "256", "-system", "be brief", "-stream", "-timeout", "90s", "hi there"},
+			args: []string{"-provider", "echo", "-model", "claude-haiku-5-5", "-max-tokens", "256", "-system", "be brief", "-stream", "-timeout", "90s", "-hedge-delay", "500ms", "hi there"},
 			want: Config{
-				Provider: "echo", Model: "claude-haiku-5-5", MaxTokens: 256, System: "be brief",
-				Prompt: "hi there", Stream: true, Timeout: 90 * time.Second, AnthropicAPIKey: "sk-test",
+				Providers: []string{"echo"}, HedgeDelay: 500 * time.Millisecond, Model: "claude-haiku-5-5", MaxTokens: 256,
+				System: "be brief", Prompt: "hi there", Stream: true, Timeout: 90 * time.Second, AnthropicAPIKey: "sk-test",
 			},
 		},
 		{
 			name: "flag=value form",
 			args: []string{"-max-tokens=10", "q"},
 			want: Config{
-				Provider: DefaultProvider, Model: DefaultModel, MaxTokens: 10,
-				Prompt: "q", AnthropicAPIKey: "sk-test",
+				Providers: []string{DefaultProvider}, HedgeDelay: DefaultHedgeDelay, Model: DefaultModel,
+				MaxTokens: 10, Prompt: "q", AnthropicAPIKey: "sk-test",
+			},
+		},
+		{
+			name: "provider list",
+			args: []string{"-provider", " anthropic , echo", "q"},
+			want: Config{
+				Providers: []string{"anthropic", "echo"}, HedgeDelay: DefaultHedgeDelay, Model: DefaultModel,
+				MaxTokens: DefaultMaxTokens, Prompt: "q", AnthropicAPIKey: "sk-test",
 			},
 		},
 	}
@@ -53,7 +62,7 @@ func TestLoad(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if got != tt.want {
+			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("got  %+v\nwant %+v", got, tt.want)
 			}
 		})
@@ -86,6 +95,9 @@ func TestLoad_UsageErrors(t *testing.T) {
 		{"negative max tokens", []string{"-max-tokens=-5", "hi"}, "got -5"},
 		{"bad duration", []string{"-timeout", "10", "hi"}, `invalid value "10" for flag -timeout`},
 		{"negative timeout", []string{"-timeout=-1s", "hi"}, "-timeout must not be negative, got -1s"},
+		{"negative hedge delay", []string{"-hedge-delay=-1s", "hi"}, "-hedge-delay must not be negative"},
+		{"empty provider in list", []string{"-provider", "anthropic,,echo", "hi"}, "empty provider name"},
+		{"provider listed twice", []string{"-provider", "echo,echo", "hi"}, `provider "echo" listed twice`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -116,7 +128,7 @@ func TestPrintUsage(t *testing.T) {
 	var buf bytes.Buffer
 	PrintUsage(&buf)
 	out := buf.String()
-	for _, want := range []string{"usage: gateway", "-provider", "-model", DefaultModel, "-max-tokens", "-system", "-stream", "-timeout"} {
+	for _, want := range []string{"usage: gateway", "-provider", "-model", DefaultModel, "-max-tokens", "-system", "-stream", "-timeout", "-hedge-delay"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("usage output missing %q:\n%s", want, out)
 		}

@@ -16,6 +16,7 @@ import (
 
 	"github.com/elsant/llm-gateway/internal/config"
 	"github.com/elsant/llm-gateway/internal/gateway"
+	"github.com/elsant/llm-gateway/internal/hedge"
 	"github.com/elsant/llm-gateway/internal/provider/anthropic"
 	"github.com/elsant/llm-gateway/internal/provider/echo"
 )
@@ -116,9 +117,30 @@ func stream(ctx context.Context, provider gateway.Provider, cfg config.Config, s
 
 var errNoAPIKey = errors.New(config.EnvAnthropicAPIKey + " is not set")
 
-// newProvider returns the provider selected by -provider.
+// newProvider returns the provider selected by -provider: the provider
+// itself for one name, a hedge across them, in order, for several.
 func newProvider(cfg config.Config) (gateway.Provider, error) {
-	switch cfg.Provider {
+	providers := make([]gateway.Provider, 0, len(cfg.Providers))
+	for _, name := range cfg.Providers {
+		p, err := newNamedProvider(name, cfg)
+		if err != nil {
+			return nil, err
+		}
+		providers = append(providers, p)
+	}
+	switch len(providers) {
+	case 0:
+		return nil, errors.New("no -provider given")
+	case 1:
+		return providers[0], nil
+	default:
+		return &hedge.Provider{Providers: providers, Delay: cfg.HedgeDelay}, nil
+	}
+}
+
+// newNamedProvider builds one provider by its -provider name.
+func newNamedProvider(name string, cfg config.Config) (gateway.Provider, error) {
+	switch name {
 	case "anthropic":
 		if cfg.AnthropicAPIKey == "" {
 			return nil, errNoAPIKey
@@ -127,7 +149,7 @@ func newProvider(cfg config.Config) (gateway.Provider, error) {
 	case "echo":
 		return echo.Provider{}, nil
 	default:
-		return nil, fmt.Errorf("unknown -provider %q (want anthropic or echo)", cfg.Provider)
+		return nil, fmt.Errorf("unknown -provider %q (want anthropic or echo)", name)
 	}
 }
 

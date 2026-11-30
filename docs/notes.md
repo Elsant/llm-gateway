@@ -398,3 +398,46 @@ same send in a `select` with `default`.
   receives, on a receive from a channel nobody closes, or on a read from a
   body nobody closes. All three are covered here by ctx + `Send` + closing
   the body in the producer.
+
+## Day 20: hedged requests
+
+### Project: `internal/hedge`
+`hedge.Provider{Providers, Delay}` is itself a `gateway.Provider`: the same
+request goes to several providers, staggered, and the first success wins.
+CLI: `-provider anthropic,echo -hedge-delay 2s` (echo stands in for a second
+real provider until there is one).
+
+Algorithm, all in one `select` loop in the calling goroutine:
+1. Start provider 0. Arm a timer for `Delay`.
+2. Timer fires → start the next provider, re-arm.
+3. An attempt fails → start the next provider **right away** (waiting for
+   the timer after a known failure only adds latency), re-arm.
+4. An attempt succeeds → return it; `defer cancel()` cancels the losers.
+5. All failed → `errors.Join` of every error, so `errors.Is(err,
+   gateway.ErrRateLimited)` still works on the combined error.
+6. Parent ctx done → return `ctx.Err()`.
+
+Design points:
+- **Results channel buffered to `len(Providers)`.** Losers finish after
+  `Complete` has returned and nobody reads `results` any more; with an
+  unbuffered channel each of them would block on the send forever. This is
+  the classic "first response wins" leak. `goleak.VerifyTestMain` guards it.
+- **A nil channel disables a `select` case** (day 16 table, now in real
+  code): once every provider is started, `tick = nil` and the timer case
+  can never fire.
+- **`timer.Reset` without draining** is safe since Go 1.23 (timers no longer
+  deliver a stale tick after `Stop`/`Reset`). Before 1.23 the idiom was
+  `if !t.Stop() { <-t.C }`.
+- **`Delay = 0` races everyone at once**: lowest latency, N× cost. The
+  default 2s means backups start only for the slow tail.
+- **Only the calling goroutine touches `started`, `errs` and the timer**;
+  attempt goroutines communicate solely through the channel. No mutex.
+- Not hedged yet: streaming. `gateway.Stream` on a hedge falls back to
+  `Complete` + word splitting. Hedging a stream means picking the winner on
+  the first chunk, then forwarding the rest — later, if it's needed.
+
+### Why hedging works (Dean & Barroso, "The Tail at Scale")
+Latency of a remote call has a long tail: most requests are fast, a few are
+very slow (GC pause, cold cache, overloaded node). Sending a backup after
+the p95 latency costs ~5% extra requests and cuts the tail dramatically,
+because two independent slow responses in a row are rare.

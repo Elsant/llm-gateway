@@ -36,6 +36,12 @@ func TestRun(t *testing.T) {
 			wantStdout: "", // checked separately below
 		},
 		{
+			name:       "unknown provider in a list",
+			args:       []string{"-provider", "echo,echo2", "hi"},
+			wantCode:   exitError,
+			wantStderr: `unknown -provider "echo2"`,
+		},
+		{
 			name:       "missing prompt is a usage error",
 			args:       []string{"-provider", "echo"},
 			wantCode:   exitUsage,

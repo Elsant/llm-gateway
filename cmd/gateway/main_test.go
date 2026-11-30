@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 
@@ -45,9 +46,14 @@ func TestDescribeError(t *testing.T) {
 			want: "provider unavailable, try again later (502 Bad Gateway: <html>bad gateway</html>)",
 		},
 		{
+			name: "timeout",
+			err:  fmt.Errorf("anthropic: send request: %w", context.DeadlineExceeded),
+			want: "timed out, raise -timeout or try again (anthropic: send request: context deadline exceeded)",
+		},
+		{
 			name: "non-API error",
-			err:  fmt.Errorf("send request: %w", context.DeadlineExceeded),
-			want: "send request: context deadline exceeded",
+			err:  fmt.Errorf("anthropic: decode response: %w", io.ErrUnexpectedEOF),
+			want: "anthropic: decode response: unexpected EOF",
 		},
 	}
 	for _, tt := range tests {

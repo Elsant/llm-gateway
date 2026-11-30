@@ -65,6 +65,7 @@ gateway [flags] "<prompt>"
 | `-max-tokens` | `1024`            | maximum number of tokens to generate |
 | `-system`     | empty (none)      | system prompt                       |
 | `-stream`     | `false`           | print the response word by word (fake stream for now) |
+| `-timeout`    | `0` (no limit)    | give up after this long, e.g. `30s`, `2m` |
 
 Flags go before the prompt:
 
@@ -95,6 +96,7 @@ internal/provider/echo/          fake provider that echoes the prompt (tests, -p
 internal/usage/                  per-client request and token counter, safe for concurrent use
 examples/fetchall/                learning experiment: concurrent fetch with goroutines + WaitGroup
 examples/channels/               learning experiment: nil/open/closed channel behavior as tests
+examples/crawler/                learning experiment: bounded-parallelism crawler on errgroup + context
 ```
 
 `internal/gateway` is the consumer-side contract; everything under

@@ -294,3 +294,60 @@ Removed the `Lock/Unlock` from `Record` and ran
 - Ruby comparison: MRI's GVL hides many races in pure Ruby code (but not
   all — `@count += 1` across threads is still racy). Go has no such net:
   `-race` in CI is the net, which is why tests run with `-race`.
+
+## Day 18: context and errgroup
+
+### Project: `-timeout`
+`gateway -timeout 30s "..."` bounds the whole exchange, streaming included.
+`run` wraps its ctx with `context.WithTimeout` (Ctrl+C still cancels
+earlier: the timeout ctx is a child of the signal ctx), and `describeError`
+reports `context.DeadlineExceeded` as "timed out". The `http.Client`
+timeout (10 min) stays as a safety net for callers that pass no deadline.
+
+### context rules that came out of it
+- **ctx is the first parameter, never a struct field.** Its lifetime is one
+  call (one request), a struct usually lives longer.
+- **Cancellation flows down, never up.** `WithTimeout`/`WithCancel` return a
+  child; cancelling the child doesn't touch the parent, cancelling the
+  parent cancels every child. That's why the CLI timeout and Ctrl+C compose.
+- **Always call `cancel`** (`defer cancel()`), even when the timeout fires
+  by itself: until then the timer and the child's registration in the parent
+  stay alive. `go vet` (lostcancel) flags a dropped cancel.
+- **`ctx.Err()` says *why*:** `context.Canceled` (someone called cancel /
+  Ctrl+C) vs `context.DeadlineExceeded` (timeout). `net/http` wraps it, so
+  `errors.Is(err, context.DeadlineExceeded)` works on a failed `Do`.
+- Go 1.21+: `context.WithTimeoutCause` / `context.Cause(ctx)` carry a custom
+  reason, but errors returned by libraries still wrap the plain `ctx.Err()`.
+- `context.WithoutCancel` (1.21) for work that must outlive the request
+  (e.g. writing the request log after the client hung up) — week 4.
+- Ruby comparison: there is no built-in equivalent. `Timeout.timeout` raises
+  into an arbitrary point of another thread (and is famously unsafe);
+  `context` is cooperative: code checks `ctx.Done()` at points where
+  stopping is safe.
+
+### Experiment: `examples/crawler`
+A crawler with bounded parallelism on `errgroup.WithContext` + `SetLimit`.
+
+- **Level by level.** For each depth one coordinator loop calls `g.Go` per
+  new URL; `SetLimit(n)` makes `g.Go` block while n fetches run, which is the
+  back-pressure. The "seen" set is touched only by the coordinator, so no
+  lock. Results go to `pages[i]` (the `fetchall` trick).
+- **The deadlock trap:** with `SetLimit(n)`, calling `g.Go` *from inside* a
+  running fetch (the natural recursive crawler) blocks that goroutine while it
+  holds a slot. When all n slots do it, nobody finishes and nobody gets a
+  slot: deadlock. Fixes: a single coordinator (done here), or `g.TryGo` and
+  queue what didn't fit.
+- **Which errors cancel the group.** Returning an error from a `g.Go`
+  function cancels `gctx` for everyone, which is right for "all or nothing"
+  jobs and wrong for a crawler, where one 404 must not stop the rest. Here a
+  page error is data (`Page.Err`), only cancellation is returned.
+- **Stop scheduling on cancel:** the loop checks `gctx.Err()` before each
+  `g.Go`, otherwise it would keep starting fetches that fail instantly.
+- `TestCrawl_LimitCapsParallelism` checks the peak number of fetches in
+  flight equals the limit exactly (an `atomic.Int32` + CAS loop for the peak).
+
+### Reading: `golang.org/x/sync/errgroup`
+~150 lines. A `WaitGroup`, a `sync.Once` that keeps the *first* error, a
+`cancel` from `WithContext`, and for `SetLimit` a buffered channel used as a
+semaphore (`sem <- token{}` to acquire, `<-sem` to release). `TryGo` is the
+same send in a `select` with `default`.

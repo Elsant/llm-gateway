@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 )
 
 const (
@@ -47,6 +48,10 @@ type Config struct {
 	System    string // empty = no system prompt
 	Prompt    string
 	Stream    bool // print the response word by word as it arrives
+
+	// Timeout bounds the whole request, including reading a streamed
+	// response. Zero means no limit beyond the provider's own.
+	Timeout time.Duration
 
 	// AnthropicAPIKey may be empty: only the anthropic provider needs it, so
 	// the check belongs to whoever builds that provider.
@@ -89,6 +94,9 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	if cfg.MaxTokens <= 0 {
 		return Config{}, usageErrorf("-max-tokens must be positive, got %d", cfg.MaxTokens)
 	}
+	if cfg.Timeout < 0 {
+		return Config{}, usageErrorf("-timeout must not be negative, got %s", cfg.Timeout)
+	}
 
 	cfg.Prompt = fs.Arg(0)
 	cfg.AnthropicAPIKey = getenv(EnvAnthropicAPIKey)
@@ -115,5 +123,6 @@ func newFlagSet(cfg *Config) *flag.FlagSet {
 	fs.IntVar(&cfg.MaxTokens, "max-tokens", cfg.MaxTokens, "maximum number of tokens to generate")
 	fs.StringVar(&cfg.System, "system", cfg.System, "system prompt (empty = none)")
 	fs.BoolVar(&cfg.Stream, "stream", cfg.Stream, "print the response word by word")
+	fs.DurationVar(&cfg.Timeout, "timeout", cfg.Timeout, "give up after this long, e.g. 30s or 2m (0 = no limit)")
 	return fs
 }

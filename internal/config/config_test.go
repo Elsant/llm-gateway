@@ -6,6 +6,7 @@ import (
 	"flag"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakeEnv returns a getenv func backed by a map.
@@ -31,10 +32,10 @@ func TestLoad(t *testing.T) {
 		},
 		{
 			name: "all flags",
-			args: []string{"-provider", "echo", "-model", "claude-haiku-5-5", "-max-tokens", "256", "-system", "be brief", "-stream", "hi there"},
+			args: []string{"-provider", "echo", "-model", "claude-haiku-5-5", "-max-tokens", "256", "-system", "be brief", "-stream", "-timeout", "90s", "hi there"},
 			want: Config{
 				Provider: "echo", Model: "claude-haiku-5-5", MaxTokens: 256, System: "be brief",
-				Prompt: "hi there", Stream: true, AnthropicAPIKey: "sk-test",
+				Prompt: "hi there", Stream: true, Timeout: 90 * time.Second, AnthropicAPIKey: "sk-test",
 			},
 		},
 		{
@@ -83,6 +84,8 @@ func TestLoad_UsageErrors(t *testing.T) {
 		{"bad int", []string{"-max-tokens", "lots", "hi"}, `invalid value "lots" for flag -max-tokens`},
 		{"zero max tokens", []string{"-max-tokens", "0", "hi"}, "-max-tokens must be positive, got 0"},
 		{"negative max tokens", []string{"-max-tokens=-5", "hi"}, "got -5"},
+		{"bad duration", []string{"-timeout", "10", "hi"}, `invalid value "10" for flag -timeout`},
+		{"negative timeout", []string{"-timeout=-1s", "hi"}, "-timeout must not be negative, got -1s"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -113,7 +116,7 @@ func TestPrintUsage(t *testing.T) {
 	var buf bytes.Buffer
 	PrintUsage(&buf)
 	out := buf.String()
-	for _, want := range []string{"usage: gateway", "-provider", "-model", DefaultModel, "-max-tokens", "-system", "-stream"} {
+	for _, want := range []string{"usage: gateway", "-provider", "-model", DefaultModel, "-max-tokens", "-system", "-stream", "-timeout"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("usage output missing %q:\n%s", want, out)
 		}

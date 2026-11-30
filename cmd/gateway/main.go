@@ -65,6 +65,15 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return exitError
 	}
 
+	// The timeout covers the whole exchange, streaming included, and is
+	// derived from ctx, so Ctrl+C still cancels earlier. cancel releases the
+	// timer as soon as run returns instead of when it would have fired.
+	if cfg.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cfg.Timeout)
+		defer cancel()
+	}
+
 	if cfg.Stream {
 		return stream(ctx, provider, cfg, stdout, stderr)
 	}
@@ -124,8 +133,11 @@ func newProvider(cfg config.Config) (gateway.Provider, error) {
 // failure, timeout, bad JSON) is printed as is. The raw API error follows in
 // parentheses so the details are never lost.
 func describeError(err error) string {
-	if errors.Is(err, context.Canceled) {
+	switch {
+	case errors.Is(err, context.Canceled):
 		return "interrupted"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timed out, raise -timeout or try again (" + err.Error() + ")"
 	}
 
 	var apiErr *gateway.APIError

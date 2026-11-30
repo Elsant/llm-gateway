@@ -81,6 +81,20 @@ func TestRun(t *testing.T) {
 	}
 }
 
+func TestRun_Timeout(t *testing.T) {
+	// 1ns has always passed by the time WithTimeout compares it with the
+	// clock, so the context is already done when the provider is called.
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"-provider", "echo", "-timeout", "1ns", "hi"},
+		func(string) string { return "" }, &stdout, &stderr)
+	if code != exitError {
+		t.Errorf("exit code = %d, want %d", code, exitError)
+	}
+	if got := stderr.String(); !strings.HasPrefix(got, "error: timed out") {
+		t.Errorf("stderr = %q, want a timeout message", got)
+	}
+}
+
 func TestRun_CanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // as if the user pressed Ctrl+C before the reply arrived

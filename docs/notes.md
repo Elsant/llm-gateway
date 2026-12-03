@@ -608,3 +608,72 @@ provider calls with them. `Serve` returns `http.ErrServerClosed` right away
 when `Shutdown` starts; `run` waits for `Shutdown` itself, not for that.
 Tested end to end: `run` on `127.0.0.1:0`, a real POST, cancel, `run`
 returns nil and the port is closed.
+
+## Day 23: Postgres with pgx, sqlc and goose
+
+### Project: `internal/store`
+Schema for week 4's milestone: `clients`, `api_keys` (SHA-256 hash only,
+plus a display prefix), `requests` (one row per call: status, tokens, cost,
+duration). Nothing uses it from HTTP yet; that's day 24.
+
+- **pgx, not database/sql.** `pgxpool` is the pool; pgx speaks the
+  Postgres protocol directly (binary format, real types, `pgconn.PgError`
+  with the SQLSTATE). `database/sql` appears only where a library wants it:
+  goose gets `stdlib.OpenDBFromPool(pool)`.
+- **sqlc instead of an ORM.** SQL in `queries.sql`, schema read from the
+  goose migrations, typed Go generated into `store/db`
+  (`go generate ./internal/store`). Compared to ActiveRecord: no query
+  building at runtime, no N+1 behind your back; a wrong column name fails
+  at generation time, not in production. The price: every query is
+  written by hand, and dynamic filters are awkward. CI runs `sqlc diff` so
+  generated code can't drift from the SQL.
+- **sqlc knobs that mattered:** `rename` (`api_key_id` -> `APIKeyID`, Go
+  initialisms), `overrides` NOT NULL `timestamptz` -> `time.Time`.
+  Nullable columns stay `pgtype.Text`/`pgtype.Int8`/`pgtype.Timestamptz`.
+- **The wrapper hides pgx from callers:** `store.Client`, `store.RequestLog`
+  etc. `pgx.ErrNoRows` -> `store.ErrNotFound`, SQLSTATE `23505` (unique
+  violation) -> `store.ErrExists`. Day 24's auth code checks
+  `errors.Is(err, store.ErrNotFound)` and never imports pgx.
+- **Migrations: goose,** embedded with `//go:embed migrations/*.sql`, so
+  the binary carries its schema. `Migrate` is idempotent (goose's version
+  table).
+- **Transactions:** `pgx.BeginFunc(ctx, pool, fn)` commits when fn returns
+  nil and rolls back otherwise, panics included. sqlc's `q.WithTx(tx)`
+  runs the generated queries inside it. Test: the second
+  `CreateClientWithKey` fails on the key (duplicate hash) after the client
+  insert succeeded, and the client must not exist afterwards.
+- **`context` everywhere:** every query takes the request's ctx, so a
+  client that hangs up cancels its SQL too. `pool.Ping` at `Open` because
+  `pgxpool.New` connects lazily and a bad URL would surface on the first
+  request instead of at startup.
+
+### NULL, Go vs Ruby
+In Rails `nil` is just there. In Go a `string` can't be NULL, so a nullable
+column needs a type that can say "absent":
+
+| Column | Go type | Read | Write |
+|---|---|---|---|
+| `error_type text NULL` | `pgtype.Text{String, Valid}` | `.String` is `""` when NULL | `Valid: s != ""` |
+| `api_key_id bigint NULL` | `pgtype.Int8{Int64, Valid}` | 0 when NULL | `Valid: id != 0` |
+| `revoked_at timestamptz NULL` | `pgtype.Timestamptz` | | set by `now()` in SQL |
+
+Mapping "" or 0 to NULL works here because neither is a valid value. Where
+zero *is* valid, use a pointer (`*int`) instead, same rule as `omitempty`
+on day 2. And `SUM()` over zero rows is NULL, not 0: `COALESCE(sum(x), 0)`
+in `ClientUsage` (tested with an empty time window).
+
+### Money
+`cost_micro_usd bigint`: integer millionths of a dollar. Floats can't
+represent 0.1 exactly and errors pile up in sums; integers don't. $15 per
+million tokens is exactly 15 micro-USD per token.
+
+### Integration tests: `internal/store/storetest`
+`storetest.New(t)` returns a `*store.Store` on a fresh schema with the
+migrations applied, dropped at cleanup (`search_path` set in the pool's
+`RuntimeParams`), so tests run with `t.Parallel()`. Postgres comes from
+`TEST_DATABASE_URL` if set, else a `postgres:17-alpine` container
+(testcontainers-go, started once per test binary, removed by its Ryuk
+reaper). No Docker and no URL: skip locally, **fail in CI** (`CI` is set),
+because a skipped suite looks green.
+
+    TEST_DATABASE_URL='postgres://localhost:5432/llm_gateway_test?sslmode=disable' go test ./internal/store

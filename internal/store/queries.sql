@@ -1,0 +1,47 @@
+-- Queries for sqlc (sqlc.yaml at the repo root). Run `go generate
+-- ./internal/store` after editing; the Go code lands in internal/store/db.
+
+-- name: CreateClient :one
+INSERT INTO clients (name) VALUES ($1)
+RETURNING *;
+
+-- name: GetClientByName :one
+SELECT * FROM clients WHERE name = $1;
+
+-- name: CreateAPIKey :one
+INSERT INTO api_keys (client_id, prefix, hash) VALUES ($1, $2, $3)
+RETURNING id, client_id, prefix, created_at;
+
+-- name: GetActiveAPIKeyByHash :one
+-- The lookup on every authenticated request: one indexed probe (hash is
+-- UNIQUE) and the client name for logs.
+SELECT k.id, k.client_id, c.name AS client_name
+FROM api_keys k
+JOIN clients c ON c.id = k.client_id
+WHERE k.hash = $1 AND k.revoked_at IS NULL;
+
+-- name: RevokeAPIKey :execrows
+UPDATE api_keys SET revoked_at = now()
+WHERE id = $1 AND revoked_at IS NULL;
+
+-- name: InsertRequest :exec
+INSERT INTO requests (
+    client_id, api_key_id, request_id, model, stream, status, error_type,
+    input_tokens, output_tokens, cost_micro_usd, duration_ms
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11);
+
+-- name: ListRequests :many
+SELECT * FROM requests
+WHERE client_id = $1
+ORDER BY created_at DESC, id DESC
+LIMIT $2;
+
+-- name: ClientUsage :one
+-- COALESCE because SUM over zero rows is NULL, not 0.
+SELECT
+    count(*)                              AS requests,
+    COALESCE(sum(input_tokens), 0)::bigint   AS input_tokens,
+    COALESCE(sum(output_tokens), 0)::bigint  AS output_tokens,
+    COALESCE(sum(cost_micro_usd), 0)::bigint AS cost_micro_usd
+FROM requests
+WHERE client_id = sqlc.arg(client_id) AND created_at >= sqlc.arg(since);

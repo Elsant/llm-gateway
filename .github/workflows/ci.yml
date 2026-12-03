@@ -22,6 +22,8 @@ jobs:
         uses: golangci/golangci-lint-action@v8
         with:
           version: v2.15.0
+      - name: sqlc generated code is up to date
+        run: go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 diff
 
   test:
     name: test (-race)
@@ -31,6 +33,8 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+      # Database tests start postgres in Docker via testcontainers-go
+      # (Docker is preinstalled on ubuntu-latest).
       - name: go test
         run: go test -race -covermode=atomic -coverprofile=coverage.out ./...
       - name: coverage summary

@@ -1,0 +1,23 @@
+# sqlc generates type-safe Go from plain SQL: internal/store/queries.sql
+# against the schema in the goose migrations (sqlc skips the Down parts).
+# Regenerate with: go generate ./internal/store   (needs sqlc v1.31+)
+version: "2"
+sql:
+  - engine: postgresql
+    schema: internal/store/migrations
+    queries: internal/store/queries.sql
+    gen:
+      go:
+        package: db
+        out: internal/store/db
+        sql_package: pgx/v5
+        emit_empty_slices: true
+        rename:
+          api_key: APIKey
+          api_key_id: APIKeyID
+          cost_micro_usd: CostMicroUSD
+        overrides:
+          # NOT NULL timestamps as time.Time; nullable ones stay
+          # pgtype.Timestamptz, whose Valid field is the NULL flag.
+          - db_type: timestamptz
+            go_type: time.Time

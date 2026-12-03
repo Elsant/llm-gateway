@@ -17,6 +17,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"net/url"
 	"os"
 	"sync"
 	"testing"
@@ -107,11 +108,24 @@ func dockerAvailable() (ok bool) {
 // and the store closed when the test ends.
 func New(t testing.TB) *store.Store {
 	t.Helper()
+	s, err := store.Open(context.Background(), NewURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close) // runs before NewURL's DROP: cleanups are LIFO
+	return s
+}
+
+// NewURL creates a fresh, migrated schema and returns a database URL that
+// selects it (search_path), for code that opens its own connection, such
+// as a whole server under test. The schema is dropped when the test ends.
+func NewURL(t testing.TB) string {
+	t.Helper()
 	ctx := context.Background()
-	url := URL(t)
+	base := URL(t)
 
 	schema := "test_" + randomHex(6)
-	admin, err := pgxpool.New(ctx, url)
+	admin, err := pgxpool.New(ctx, base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,22 +139,26 @@ func New(t testing.TB) *store.Store {
 		}
 	})
 
-	cfg, err := pgxpool.ParseConfig(url)
+	// pgx sends URL parameters it doesn't know as session settings, so
+	// every connection resolves unqualified names (tables, goose's version
+	// table) in the test's schema.
+	u, err := url.Parse(base)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Every connection of the pool resolves unqualified table names in the
-	// test's schema, migrations and goose's version table included.
-	cfg.ConnConfig.RuntimeParams["search_path"] = schema
-	s, err := store.OpenConfig(ctx, cfg)
+	q := u.Query()
+	q.Set("search_path", schema)
+	u.RawQuery = q.Encode()
+
+	s, err := store.Open(ctx, u.String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(s.Close) // runs before the DROP above: cleanups are LIFO
+	defer s.Close()
 	if err := s.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	return s
+	return u.String()
 }
 
 func randomHex(n int) string {

@@ -2,10 +2,12 @@
 //
 // Usage:
 //
-//	server [-addr :8080] [-provider anthropic|echo[,...]] [-model ID]
+//	server -database-url postgres://... [-addr 127.0.0.1:8080] [-provider anthropic|echo[,...]]
 //
-// The anthropic provider reads its key from ANTHROPIC_API_KEY. SIGINT or
-// SIGTERM starts a graceful shutdown.
+// Every request to /v1/messages needs an API key (create one with
+// gatewayctl). The anthropic provider reads its key from ANTHROPIC_API_KEY,
+// the database URL may come from DATABASE_URL. SIGINT or SIGTERM starts a
+// graceful shutdown.
 package main
 
 import (
@@ -23,9 +25,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/elsant/llm-gateway/internal/gateway"
 	"github.com/elsant/llm-gateway/internal/httpapi"
+	"github.com/elsant/llm-gateway/internal/pricing"
 	"github.com/elsant/llm-gateway/internal/provider/registry"
+	"github.com/elsant/llm-gateway/internal/ratelimit"
+	"github.com/elsant/llm-gateway/internal/store"
 )
+
+// envDatabaseURL is the fallback for -database-url.
+const envDatabaseURL = "DATABASE_URL"
 
 func main() {
 	// SIGTERM is what Docker and Kubernetes send; SIGINT is Ctrl+C.
@@ -42,9 +51,12 @@ func main() {
 // config is everything the server needs, from flags and the environment.
 type config struct {
 	addr            string
+	databaseURL     string
 	providers       string
 	model           string
 	hedgeDelay      time.Duration
+	rate            float64
+	burst           int
 	requestTimeout  time.Duration
 	shutdownTimeout time.Duration
 	anthropicAPIKey string
@@ -54,22 +66,27 @@ func loadConfig(args []string, getenv func(string) string, output io.Writer) (co
 	cfg := config{anthropicAPIKey: getenv(registry.EnvAnthropicAPIKey)}
 	fs := flag.NewFlagSet("server", flag.ContinueOnError)
 	fs.SetOutput(output)
-	// Loopback by default: until API keys land, anyone who can reach the
-	// port spends the gateway's provider key.
 	fs.StringVar(&cfg.addr, "addr", "127.0.0.1:8080", "listen address (\":8080\" for all interfaces)")
+	fs.StringVar(&cfg.databaseURL, "database-url", getenv(envDatabaseURL), "Postgres URL (default $"+envDatabaseURL+")")
 	fs.StringVar(&cfg.providers, "provider", "anthropic", "provider: anthropic or echo; a comma-separated list hedges across them")
 	fs.StringVar(&cfg.model, "model", "claude-opus-5-5", "model used when a request has none")
 	fs.DurationVar(&cfg.hedgeDelay, "hedge-delay", 2*time.Second, "with several providers: start the next one after this long")
+	fs.Float64Var(&cfg.rate, "rate", 1, "requests per second per client, sustained (0 = no limit)")
+	fs.IntVar(&cfg.burst, "burst", 10, "requests a client may make at once before -rate applies")
 	fs.DurationVar(&cfg.requestTimeout, "request-timeout", 2*time.Minute, "upper bound for one request to the provider, streaming included")
 	fs.DurationVar(&cfg.shutdownTimeout, "shutdown-timeout", 30*time.Second, "how long in-flight requests get to finish on shutdown")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
-	if fs.NArg() > 0 {
+	switch {
+	case fs.NArg() > 0:
 		return config{}, fmt.Errorf("unexpected arguments: %q", fs.Args())
-	}
-	if cfg.requestTimeout <= 0 || cfg.shutdownTimeout <= 0 {
+	case cfg.databaseURL == "":
+		return config{}, errors.New("-database-url or " + envDatabaseURL + " is required (API keys and the request log live there)")
+	case cfg.requestTimeout <= 0 || cfg.shutdownTimeout <= 0:
 		return config{}, errors.New("-request-timeout and -shutdown-timeout must be positive")
+	case cfg.rate < 0 || (cfg.rate > 0 && cfg.burst < 1):
+		return config{}, errors.New("-rate must not be negative, and -burst must be at least 1 when -rate is set")
 	}
 	return cfg, nil
 }
@@ -81,16 +98,26 @@ func run(ctx context.Context, args []string, getenv func(string) string, logger 
 	if err != nil {
 		return err
 	}
-	var names []string
-	for n := range strings.SplitSeq(cfg.providers, ",") {
-		names = append(names, strings.TrimSpace(n))
-	}
-	provider, err := registry.New(names, registry.Options{AnthropicAPIKey: cfg.anthropicAPIKey, HedgeDelay: cfg.hedgeDelay})
+	provider, err := newProvider(cfg)
 	if err != nil {
 		return err
 	}
 
-	api := &httpapi.Server{Provider: provider, DefaultModel: cfg.model, Logger: logger}
+	st, err := store.Open(ctx, cfg.databaseURL)
+	if err != nil {
+		return err
+	}
+	defer st.Close() // after Shutdown below: in-flight requests still log
+
+	api := &httpapi.Server{
+		Provider:     provider,
+		Keys:         st,
+		Log:          st,
+		Health:       st.Ping,
+		Prices:       pricing.Default,
+		DefaultModel: cfg.model,
+		Logger:       logger,
+	}
 	srv := &http.Server{
 		Handler: withTimeout(api.Handler(), cfg.requestTimeout),
 		// Slowloris protection: a client must send its headers quickly.
@@ -101,7 +128,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, logger 
 		IdleTimeout: 2 * time.Minute,
 		// No WriteTimeout: it is a deadline for the whole response, and an
 		// SSE stream legitimately lasts minutes. The per-request bound is
-		// the context timeout below instead.
+		// the context timeout in withTimeout instead.
 		ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
 
@@ -139,6 +166,22 @@ func run(ctx context.Context, args []string, getenv func(string) string, logger 
 	}
 	logger.Info("stopped")
 	return nil
+}
+
+// newProvider builds the provider chain: the -provider list (hedged if
+// several), behind a per-client rate limiter unless -rate is 0.
+func newProvider(cfg config) (gateway.Provider, error) {
+	var names []string
+	for n := range strings.SplitSeq(cfg.providers, ",") {
+		names = append(names, strings.TrimSpace(n))
+	}
+	p, err := registry.New(names, registry.Options{AnthropicAPIKey: cfg.anthropicAPIKey, HedgeDelay: cfg.hedgeDelay})
+	if err != nil || cfg.rate == 0 {
+		return p, err
+	}
+	// Limiting goes in front of the hedge, not behind it: one client
+	// request is one token, however many providers it fans out to.
+	return &ratelimit.Provider{Next: p, Limiter: &ratelimit.Limiter{Rate: cfg.rate, Burst: cfg.burst}}, nil
 }
 
 // withTimeout bounds each request's context. http.TimeoutHandler would

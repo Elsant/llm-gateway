@@ -9,9 +9,15 @@ import (
 // Chunk is one piece of a streamed response. A chunk with a non-nil Err is
 // the last one sent: the stream failed mid-way (connection dropped, provider
 // overloaded, ctx done) and Text is empty.
+//
+// A stream that completes sends a last chunk with End set and no Text: the
+// response's metadata (Model, StopReason, Usage; End.Text is empty), known
+// only once generation is over. The gateway bills from End.Usage. Readers
+// that only print text can ignore it: its Text is "".
 type Chunk struct {
 	Text string
 	Err  error
+	End  *Response
 }
 
 // Streamer is implemented by providers that can stream a response as it is
@@ -38,8 +44,9 @@ func Stream(ctx context.Context, p Provider, req Request) (<-chan Chunk, error) 
 }
 
 // streamWords is the fallback for providers without native streaming: the
-// whole response is fetched first, then sent one word at a time.
-// Concatenating every chunk gives back the full text, whitespace included.
+// whole response is fetched first, then sent one word at a time, then an
+// End chunk with the metadata. Concatenating every chunk's Text gives back
+// the full text, whitespace included.
 func streamWords(ctx context.Context, p Provider, req Request) (<-chan Chunk, error) {
 	resp, err := p.Complete(ctx, req)
 	if err != nil {
@@ -54,6 +61,9 @@ func streamWords(ctx context.Context, p Provider, req Request) (<-chan Chunk, er
 				return
 			}
 		}
+		end := resp
+		end.Text = ""
+		Send(ctx, out, Chunk{End: &end})
 	}()
 	return out, nil
 }

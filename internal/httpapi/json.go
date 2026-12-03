@@ -17,6 +17,8 @@ const maxBodyBytes = 1 << 20
 // Error types of the API. Clients switch on these, not on messages.
 const (
 	errInvalidRequest   = "invalid_request"
+	errUnauthorized     = "unauthorized"
+	errClientClosed     = "client_closed" // request log only: the client hung up mid-stream
 	errNotFound         = "not_found"
 	errMethodNotAllowed = "method_not_allowed"
 	errTooLarge         = "request_too_large"

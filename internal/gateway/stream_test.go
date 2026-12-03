@@ -45,6 +45,9 @@ func collect(ch <-chan Chunk) ([]string, error) {
 		if c.Err != nil {
 			return got, c.Err
 		}
+		if c.End != nil {
+			continue
+		}
 		got = append(got, c.Text)
 	}
 	return got, nil
@@ -85,6 +88,23 @@ func TestStream_FallbackSplitsWords(t *testing.T) {
 	got, err := collect(ch)
 	if err != nil || !slices.Equal(got, want) {
 		t.Errorf("got %q, %v; want %q, nil", got, err, want)
+	}
+}
+
+func TestStream_FallbackEndsWithMetadata(t *testing.T) {
+	p := fakeProvider{text: "a b"}
+	ch, err := Stream(context.Background(), p, Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last Chunk
+	for c := range ch {
+		last = c
+	}
+	want, _ := p.Complete(context.Background(), Request{})
+	want.Text = ""
+	if last.End == nil || *last.End != want || last.Text != "" {
+		t.Errorf("last chunk = %+v (End %+v), want End = %+v without text", last, last.End, want)
 	}
 }
 

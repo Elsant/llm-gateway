@@ -116,6 +116,12 @@ type StreamEvent struct {
 	// Error is set on an "error" event: the API failed after the 200 status
 	// line was already sent, e.g. overloaded_error mid-stream.
 	Error *ErrorDetail `json:"error,omitempty"`
+	// Message is set on message_start: the response so far, with the model
+	// and usage.input_tokens (output_tokens is a placeholder there).
+	Message *MessageResponse `json:"message,omitempty"`
+	// Usage is set on message_delta: output_tokens is the running total for
+	// the whole response, not an increment.
+	Usage *Usage `json:"usage,omitempty"`
 }
 
 // StreamDelta is the "delta" object of content_block_delta and

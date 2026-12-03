@@ -52,11 +52,6 @@ func Open(ctx context.Context, url string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: parse url: %w", err)
 	}
-	return OpenConfig(ctx, cfg)
-}
-
-// OpenConfig is Open with a prepared pool config (tests set search_path).
-func OpenConfig(ctx context.Context, cfg *pgxpool.Config) (*Store, error) {
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("store: connect: %w", err)

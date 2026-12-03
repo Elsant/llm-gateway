@@ -71,8 +71,16 @@ func TestStream_Fallback(t *testing.T) {
 	if text.String() != "one two three" {
 		t.Errorf("deltas joined = %q", text.String())
 	}
-	if last := events[len(events)-1]; last.name != "done" {
-		t.Errorf("last event = %+v, want done", last)
+	last := events[len(events)-1]
+	if last.name != "done" {
+		t.Fatalf("last event = %+v, want done", last)
+	}
+	var done doneEvent
+	if err := json.Unmarshal([]byte(last.data), &done); err != nil {
+		t.Fatal(err)
+	}
+	if want := (doneEvent{Model: echo.Model, StopReason: "end_turn", Usage: usage{InputTokens: 3, OutputTokens: 3}}); done != want {
+		t.Errorf("done = %+v, want %+v", done, want)
 	}
 }
 
@@ -144,6 +152,8 @@ func TestStream_ClientGoneStopsProducer(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/messages", strings.NewReader(streamBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+testKey.Plain)
 	rec := &cancelAfterWrites{ResponseRecorder: httptest.NewRecorder(), n: 3, cancel: cancel}
 	s.Handler().ServeHTTP(rec, req)
 

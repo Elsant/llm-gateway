@@ -7,17 +7,30 @@
 package httpapi
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"strings"
 
 	"github.com/elsant/llm-gateway/internal/gateway"
+	"github.com/elsant/llm-gateway/internal/pricing"
 )
 
 // Server holds the dependencies of the handlers. Build one with its fields
 // set and serve Handler().
 type Server struct {
 	Provider gateway.Provider
+	// Keys authenticates /v1/messages. Required: there is no anonymous mode,
+	// since every request spends the gateway's own provider credit.
+	Keys KeyStore
+	// Prices is the model allowlist and the cost table: a request for a
+	// model without a price is rejected. nil allows any model at cost 0
+	// (tests only).
+	Prices pricing.Table
+	// Log receives one row per authenticated request. nil = not logged.
+	Log RequestLogger
+	// Health, if set, is checked by GET /healthz (the database ping).
+	Health func(context.Context) error
 	// DefaultModel is used when a request has no "model".
 	DefaultModel string
 	Logger       *slog.Logger
@@ -32,10 +45,13 @@ type Server struct {
 // a method is more specific than the same path without one, so "POST
 // /v1/messages" still wins for POST.
 func (s *Server) Handler() http.Handler {
+	if s.Keys == nil {
+		panic("httpapi: Server.Keys is required") // a wiring mistake, caught at startup
+	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/messages", s.handleMessages)
+	mux.Handle("POST /v1/messages", s.authenticate(http.HandlerFunc(s.handleMessages)))
 	mux.HandleFunc("/v1/messages", methodNotAllowed(http.MethodPost))
-	mux.HandleFunc("GET /healthz", handleHealth) // GET also matches HEAD
+	mux.HandleFunc("GET /healthz", s.handleHealth) // GET also matches HEAD
 	mux.HandleFunc("/healthz", methodNotAllowed(http.MethodGet, http.MethodHead))
 	mux.HandleFunc("/", handleNotFound)
 
@@ -44,7 +60,14 @@ func (s *Server) Handler() http.Handler {
 	return chain(mux, s.withRequestID, s.logRequests, s.recoverPanics)
 }
 
-func handleHealth(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if s.Health != nil {
+		if err := s.Health(r.Context()); err != nil {
+			s.logger().ErrorContext(r.Context(), "health check failed", "err", err)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 

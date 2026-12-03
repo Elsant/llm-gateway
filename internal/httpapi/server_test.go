@@ -9,12 +9,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"go.uber.org/goleak"
 
+	"github.com/elsant/llm-gateway/internal/auth"
 	"github.com/elsant/llm-gateway/internal/gateway"
 	"github.com/elsant/llm-gateway/internal/provider/echo"
+	"github.com/elsant/llm-gateway/internal/store"
 )
 
 func TestMain(m *testing.M) {
@@ -34,15 +37,64 @@ func failing(err error) gateway.Provider {
 	})
 }
 
-func newTestServer(p gateway.Provider) (*Server, *bytes.Buffer) {
-	var logs bytes.Buffer
-	return &Server{Provider: p, DefaultModel: "default-model", Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, &logs
+// testKey is the one valid API key of newTestServer's key store.
+var testKey = auth.NewKey()
+
+var testOwner = store.KeyOwner{KeyID: 7, ClientID: 42, ClientName: "acme"}
+
+// keyMap is an in-memory KeyStore.
+type keyMap map[string]store.KeyOwner
+
+func (m keyMap) ActiveKeyByHash(_ context.Context, hash []byte) (store.KeyOwner, error) {
+	if o, ok := m[string(hash)]; ok {
+		return o, nil
+	}
+	return store.KeyOwner{}, store.ErrNotFound
 }
 
+// logSink is an in-memory RequestLogger.
+type logSink struct {
+	mu   sync.Mutex
+	rows []store.RequestLog
+	err  error
+}
+
+func (l *logSink) LogRequest(ctx context.Context, r store.RequestLog) error {
+	if ctx.Err() != nil {
+		return ctx.Err() // a canceled ctx would make a real insert fail too
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.rows = append(l.rows, r)
+	return l.err
+}
+
+func (l *logSink) only(t *testing.T) store.RequestLog {
+	t.Helper()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.rows) != 1 {
+		t.Fatalf("logged %d rows, want 1: %+v", len(l.rows), l.rows)
+	}
+	return l.rows[0]
+}
+
+func newTestServer(p gateway.Provider) (*Server, *bytes.Buffer) {
+	var logs bytes.Buffer
+	return &Server{
+		Provider:     p,
+		Keys:         keyMap{string(testKey.Hash): testOwner},
+		DefaultModel: "default-model",
+		Logger:       slog.New(slog.NewJSONHandler(&logs, nil)),
+	}, &logs
+}
+
+// do sends an authenticated JSON request.
 func do(t *testing.T, h http.Handler, method, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+testKey.Plain)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec
@@ -172,6 +224,7 @@ func TestMessages_ContentType(t *testing.T) {
 		{"application/jsonx", http.StatusUnsupportedMediaType},
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(validBody))
+		req.Header.Set("Authorization", "Bearer "+testKey.Plain)
 		if tt.ct != "" {
 			req.Header.Set("Content-Type", tt.ct)
 		}

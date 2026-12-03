@@ -677,3 +677,94 @@ reaper). No Docker and no URL: skip locally, **fail in CI** (`CI` is set),
 because a skipped suite looks green.
 
     TEST_DATABASE_URL='postgres://localhost:5432/llm_gateway_test?sslmode=disable' go test ./internal/store
+
+## Day 24: API keys, request log with cost, rate limiting wired in
+
+### What a request goes through now
+    withTimeout -> requestID -> log -> recover -> mux
+      POST /v1/messages -> authenticate -> handleMessages
+        -> ratelimit.Provider (per client) -> hedge / provider
+      deferred: record -> requests row
+
+### API keys (`internal/auth`, `gatewayctl`)
+- Key = `lgw_` + 32 random bytes base64url. The prefix makes a leaked key
+  recognizable (secret scanners), and `FromRequest` rejects anything else
+  without a database round trip.
+- **SHA-256, not bcrypt.** Slow hashes protect low-entropy passwords from
+  guessing; 256 random bits can't be guessed anyway. A fast, deterministic
+  hash also allows `WHERE hash = $1` on a unique index: one probe per
+  request. bcrypt would need the key ID in the token and a ~50 ms compare
+  per request.
+- **No constant-time compare:** lookup is by hash; timing depends on the
+  hash, which an attacker can't steer toward a stored one.
+- Display prefix (`lgw_` + 8 chars) stored for listings; the full key is
+  printed once by `gatewayctl create-client/create-key`.
+- `Authorization: Bearer` or `x-api-key` (what Anthropic's own clients send).
+- **No anonymous mode:** `httpapi.Server.Handler()` panics without `Keys`.
+  An unauthenticated gateway spends its owner's provider credit for anyone
+  who can reach it (the security review of day 22 flagged exactly this,
+  including DNS rebinding against a loopback-only server).
+- A database error during the lookup is a 500, not a 401: an outage is not
+  the client's bad key.
+
+### Rate limiting, finally connected
+`authenticate` puts the client ID into the context with
+`ratelimit.WithClient`, the `ratelimit.Provider` from day 21 sits in front of
+the provider chain (`-rate 1 -burst 10` per client, `-rate 0` off). It wraps
+the hedge, not each provider: one client request is one token, however
+many providers it fans out to. Requests rejected before the provider (bad
+JSON, unknown model) cost no token.
+
+### Request log and cost (`internal/pricing`, `httpapi/record.go`)
+- One row per authenticated request, failures included, with the status
+  the client got and an error type. Written in a `defer` from a recorder
+  wrapped around the handler's `ResponseWriter`, so every exit path is
+  covered.
+- **Cost** = `pricing.Table` (micro-USD per million tokens, Anthropic's
+  first-party rates from the Claude API reference, cached 2026-11-03),
+  rounded *up* to a whole micro-dollar. Claude Haiku 5.5's long-prompt rate
+  (over 100K input tokens, whole request at the higher rate) is modeled.
+  The price table doubles as the **model allowlist**: no price, no service
+  (400 with the supported list), so a client can't pick a model the
+  gateway can't bill.
+- Hedged requests are billed for the model that **answered** (`resp.Model`),
+  not the one requested.
+- **Streaming usage:** `gateway.Chunk` got an `End *Response` on its last
+  chunk. Anthropic's stream carries `input_tokens` in `message_start` and
+  the running `output_tokens` total in `message_delta`; the fallback copies
+  them from `Complete`. The SSE `done` event now includes model, stop
+  reason and usage.
+- A client that hangs up mid-stream: the row is still written (status 200,
+  type `client_closed`), because tokens were generated and paid for.
+- **`context.WithoutCancel`** (Go 1.21): the insert runs after the client
+  may be gone, so `r.Context()` can be canceled; `WithoutCancel` keeps its
+  values (request ID) and drops the cancellation, and a 5 s timeout puts a
+  bound back. Test fake fails on a canceled ctx to prove it.
+- **Flush before the insert:** net/http buffers a small body until the
+  handler returns, so a deferred insert would delay the client too.
+  `ResponseController.Flush()` sends the response first.
+- A failed insert is logged and swallowed: losing a log row beats failing
+  a request that was served (and billed upstream).
+
+### Layers, without the fanaticism
+handler (`httpapi`: HTTP, auth, status mapping) -> provider chain
+(`ratelimit`, `hedge`, providers) -> repository (`store`). No separate
+"service" package yet: the only business logic is pricing, and it is a
+pure function in its own package. `httpapi` declares the two interfaces it
+needs (`KeyStore`, `RequestLogger`), one method each; `*store.Store`
+satisfies both, tests use a map and a slice.
+
+### Operating it
+    gatewayctl migrate
+    gatewayctl create-client acme            # prints lgw_... once
+    server -provider anthropic                # DATABASE_URL, ANTHROPIC_API_KEY from env
+    gatewayctl usage -since 168h acme
+
+`/healthz` pings the database (503 when it's down), still without a key.
+
+### Integration tests
+`storetest.NewURL(t)` returns a URL with `search_path` set to a fresh,
+migrated schema (pgx passes unknown URL parameters as session settings), so
+`cmd/server` and `cmd/gatewayctl` are tested end to end: real server on
+`127.0.0.1:0`, real Postgres, a key created through the store, a request
+with it, a 401 without it, the row in `requests` afterwards.

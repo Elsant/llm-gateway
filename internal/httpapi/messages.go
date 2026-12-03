@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/elsant/llm-gateway/internal/gateway"
 )
@@ -86,32 +89,50 @@ func (m *messageRequest) toGateway(defaultModel string) gateway.Request {
 }
 
 func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
+	// Own recorder: the request log needs the final status, whatever path
+	// below writes it.
+	rec := &statusRecorder{ResponseWriter: w}
+	w = rec
+	o := &outcome{start: time.Now()}
+	defer s.record(r, rec, o)
+
 	var body messageRequest
 	if err := decodeJSON(w, r, &body); err != nil {
 		err.write(w)
 		return
 	}
+	req := body.toGateway(s.DefaultModel)
+	o.model, o.stream = req.Model, body.Stream
 	if err := body.validate(); err != nil {
 		err.write(w)
 		return
 	}
-	req := body.toGateway(s.DefaultModel)
+	if s.Prices != nil && !s.Prices.Known(req.Model) {
+		e := badRequest("unknown model, see fields")
+		e.fields = map[string]string{"model": "not served by this gateway; supported: " + strings.Join(slices.Sorted(maps.Keys(s.Prices)), ", ")}
+		e.write(w)
+		return
+	}
 
 	if body.Stream {
-		s.streamMessages(w, r, req)
+		s.streamMessages(w, r, req, o)
 		return
 	}
 	resp, err := s.Provider.Complete(r.Context(), req)
 	if err != nil {
-		s.writeProviderError(w, r, err)
+		o.errType = s.writeProviderError(w, r, err)
 		return
 	}
+	o.served(resp)
 	writeJSON(w, http.StatusOK, messageResponse{
 		Model:      resp.Model,
 		Content:    resp.Text,
 		StopReason: resp.StopReason,
 		Usage:      usage{InputTokens: resp.Usage.InputTokens, OutputTokens: resp.Usage.OutputTokens},
 	})
+	// net/http buffers a small body until the handler returns; without this
+	// Flush the client would also wait for the deferred request log insert.
+	_ = http.NewResponseController(w).Flush()
 }
 
 // streamMessages answers with server-sent events:
@@ -120,12 +141,12 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 //	data: {"text":"Hello"}
 //
 //	event: done
-//	data: {}
+//	data: {"model":"...","stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}
 //
 // An error before the first byte is a normal JSON error response with its
 // status. Once the 200 is sent the status can't change, so a later failure
 // is an "error" event with the usual error body as data, and ends the stream.
-func (s *Server) streamMessages(w http.ResponseWriter, r *http.Request, req gateway.Request) {
+func (s *Server) streamMessages(w http.ResponseWriter, r *http.Request, req gateway.Request, o *outcome) {
 	// The handler may stop reading early (write failed, error chunk). Its
 	// own cancel stops the producer right then, instead of relying on
 	// net/http to cancel r.Context() at some point after we return.
@@ -134,7 +155,7 @@ func (s *Server) streamMessages(w http.ResponseWriter, r *http.Request, req gate
 
 	chunks, err := gateway.Stream(ctx, s.Provider, req)
 	if err != nil {
-		s.writeProviderError(w, r, err)
+		o.errType = s.writeProviderError(w, r, err)
 		return
 	}
 
@@ -155,32 +176,58 @@ func (s *Server) streamMessages(w http.ResponseWriter, r *http.Request, req gate
 		return rc.Flush() == nil
 	}
 
+	var end *gateway.Response
 	for chunk := range chunks {
-		if chunk.Err != nil {
+		switch {
+		case chunk.Err != nil:
 			status, typ, msg := classify(chunk.Err)
+			o.errType = typ // the status stays 200: it was sent with the first byte
 			s.logger().ErrorContext(r.Context(), "stream failed", "status", status, "err", chunk.Err)
 			send("error", errorBody{Error: errorDetail{Type: typ, Message: msg}})
 			return
-		}
-		if !send("delta", map[string]string{"text": chunk.Text}) {
-			return
+		case chunk.End != nil:
+			end = chunk.End
+		default:
+			if !send("delta", map[string]string{"text": chunk.Text}) {
+				o.errType = errClientClosed // tokens were still generated and are billed
+				return
+			}
 		}
 	}
 	// The channel also closes without an error chunk when ctx is done; then
 	// the client is gone and there is no one to tell.
-	if r.Context().Err() == nil {
-		send("done", struct{}{})
+	if r.Context().Err() != nil {
+		o.errType = errClientClosed
+		return
 	}
+	done := messageResponse{}
+	if end != nil {
+		o.served(*end)
+		done = messageResponse{Model: end.Model, StopReason: end.StopReason,
+			Usage: usage{InputTokens: end.Usage.InputTokens, OutputTokens: end.Usage.OutputTokens}}
+	}
+	send("done", doneEvent{Model: done.Model, StopReason: done.StopReason, Usage: done.Usage})
+}
+
+// doneEvent is the data of the final SSE event: everything of a
+// messageResponse except the text, which went out in the deltas.
+type doneEvent struct {
+	Model      string `json:"model"`
+	StopReason string `json:"stop_reason"`
+	Usage      usage  `json:"usage"`
 }
 
 // writeProviderError maps a provider failure to a response. Details stay in
 // the log: a client of the gateway gets a status and a type it can act on,
 // not the upstream's raw message (which can mention the gateway's own key).
-func (s *Server) writeProviderError(w http.ResponseWriter, r *http.Request, err error) {
+//
+// It returns the error type it wrote, for the request log.
+func (s *Server) writeProviderError(w http.ResponseWriter, r *http.Request, err error) string {
 	status, typ, msg := classify(err)
 	level := slogLevel(status)
 	s.logger().Log(r.Context(), level, "provider failed", "status", status, "err", err)
 	writeError(w, status, typ, msg)
+	return typ
 }
 
 // classify picks the status, error type and client-facing message for a

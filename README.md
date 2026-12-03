@@ -93,7 +93,10 @@ each followed by the HTTP status, `error.type` and `error.message` from the API.
 ```
 cmd/gateway/                     CLI entrypoint: wires config, provider and output
 cmd/server/                      HTTP server entrypoint: flags, http.Server timeouts, graceful shutdown
-internal/httpapi/                HTTP API: POST /v1/messages (JSON and SSE), middleware, error format
+cmd/gatewayctl/                  admin CLI: migrations, clients, API keys, usage
+internal/auth/                   API key generation, hashing, extraction from requests
+internal/httpapi/                HTTP API: POST /v1/messages (JSON and SSE), auth, request log, middleware
+internal/pricing/                per-model prices (micro-USD), cost of a request; doubles as the model allowlist
 internal/config/                 flags + environment -> Config
 internal/gateway/                Provider interface, Request/Response, APIError and sentinel errors
 internal/provider/anthropic/     Anthropic client implementing gateway.Provider
@@ -117,21 +120,39 @@ examples/workerpool/             learning experiment: worker pool with graceful 
 
 ## HTTP server
 
+Needs Postgres for API keys and the request log.
+
 ```bash
-go run ./cmd/server -provider echo           # or anthropic (needs ANTHROPIC_API_KEY)
+export DATABASE_URL='postgres://localhost:5432/llm_gateway?sslmode=disable'
+go run ./cmd/gatewayctl migrate
+go run ./cmd/gatewayctl create-client acme    # prints an lgw_... key once
+go run ./cmd/server -provider echo            # or anthropic (needs ANTHROPIC_API_KEY)
+
 curl -s localhost:8080/v1/messages -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $KEY" \
   -d '{"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}'
+
+go run ./cmd/gatewayctl usage -since 24h acme # requests, tokens, cost
 ```
 
-`POST /v1/messages` takes `model` (optional, defaults to `-model`), `max_tokens`,
+`POST /v1/messages` needs an API key (`Authorization: Bearer lgw_...` or
+`x-api-key`) and `Content-Type: application/json`. It takes `model` (optional,
+defaults to `-model`; only models with a price are served), `max_tokens`,
 `system`, `messages` (`role` + string `content`, last one from `user`) and
 `stream`. With `"stream": true` the reply is server-sent events: `delta`
-(`{"text": ...}`), then `done`, or `error` if the provider fails mid-stream.
-Errors always look like `{"error": {"type": "...", "message": "...", "fields": {...}}}`.
-`Content-Type: application/json` is required. `GET /healthz` returns
-`{"status":"ok"}`. Flags: `-addr` (default `127.0.0.1:8080`), `-provider`, `-model`,
-`-hedge-delay`, `-request-timeout`, `-shutdown-timeout`. SIGINT/SIGTERM shut
-down gracefully.
+(`{"text": ...}`), then `done` (model, stop reason, usage), or `error` if the
+provider fails mid-stream. Errors always look like
+`{"error": {"type": "...", "message": "...", "fields": {...}}}`.
+Every authenticated request is logged in Postgres with tokens and cost.
+
+`GET /healthz` (no key) returns `{"status":"ok"}`, or 503 when the database is
+down. Server flags: `-addr` (default `127.0.0.1:8080`), `-database-url`
+(default `$DATABASE_URL`), `-provider`, `-model`, `-hedge-delay`, `-rate` and
+`-burst` (per-client limit, default 1/s with bursts of 10), `-request-timeout`,
+`-shutdown-timeout`. SIGINT/SIGTERM shut down gracefully.
+
+`gatewayctl` commands: `migrate`, `create-client NAME`, `create-key CLIENT`,
+`revoke-key KEY_ID`, `usage [-since 24h] CLIENT`.
 
 ## Development
 

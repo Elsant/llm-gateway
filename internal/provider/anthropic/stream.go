@@ -41,10 +41,13 @@ func (c *Client) Stream(ctx context.Context, req gateway.Request) (<-chan gatewa
 		// out went away; the request ctx does the same on cancel.
 		defer func() { _ = body.Close() }()
 
-		err := readStream(body, func(text string) bool {
+		end, err := readStream(body, func(text string) bool {
 			return gateway.Send(ctx, out, gateway.Chunk{Text: text})
 		})
-		if err != nil && ctx.Err() == nil {
+		switch {
+		case err == nil:
+			gateway.Send(ctx, out, gateway.Chunk{End: &end})
+		case ctx.Err() == nil:
 			gateway.Send(ctx, out, gateway.Chunk{Err: fmt.Errorf("anthropic: %w", err)})
 		}
 	}()
@@ -80,13 +83,15 @@ func (c *Client) openStream(ctx context.Context, req gateway.Request) (io.ReadCl
 }
 
 // readStream parses the server-sent events in r and calls emit for every
-// text delta. It returns nil after message_stop or when emit returns false
-// (the reader went away), the API error of an "error" event, and
-// errUnexpectedEnd if the body ends before message_stop.
-func readStream(r io.Reader, emit func(text string) bool) error {
+// text delta. After message_stop it returns the response metadata (model,
+// stop reason, usage; no text) and nil. It also returns nil when emit
+// returns false (the reader went away), the API error of an "error" event,
+// and errUnexpectedEnd if the body ends before message_stop.
+func readStream(r io.Reader, emit func(text string) bool) (gateway.Response, error) {
 	var (
 		done   bool  // message_stop seen, or the reader went away
 		apiErr error // from an "error" event
+		end    gateway.Response
 	)
 	err := readEvents(r, func(data []byte) bool {
 		var ev api.StreamEvent
@@ -94,6 +99,21 @@ func readStream(r io.Reader, emit func(text string) bool) error {
 			return true // a payload we can't parse is skipped, not fatal
 		}
 		switch ev.Type {
+		case "message_start":
+			if m := ev.Message; m != nil {
+				end.Model = m.Model
+				end.Usage.InputTokens = m.Usage.InputTokens
+			}
+		case "message_delta":
+			if ev.Delta != nil && ev.Delta.StopReason != "" {
+				end.StopReason = ev.Delta.StopReason
+			}
+			if u := ev.Usage; u != nil {
+				end.Usage.OutputTokens = u.OutputTokens // running total
+				if u.InputTokens > 0 {
+					end.Usage.InputTokens = u.InputTokens
+				}
+			}
 		case "content_block_delta":
 			if ev.Delta != nil && ev.Delta.Type == "text_delta" && ev.Delta.Text != "" {
 				done = !emit(ev.Delta.Text)
@@ -106,17 +126,17 @@ func readStream(r io.Reader, emit func(text string) bool) error {
 			apiErr = streamError(ev.Error)
 			return false
 		}
-		return true // message_start, ping, content_block_start/stop, message_delta
+		return true // ping, content_block_start/stop, unknown events
 	})
 	switch {
 	case apiErr != nil:
-		return fmt.Errorf("api: %w", apiErr)
+		return gateway.Response{}, fmt.Errorf("api: %w", apiErr)
 	case done:
-		return nil
+		return end, nil
 	case err != nil:
-		return fmt.Errorf("read stream: %w", err)
+		return gateway.Response{}, fmt.Errorf("read stream: %w", err)
 	default:
-		return errUnexpectedEnd
+		return gateway.Response{}, errUnexpectedEnd
 	}
 }
 

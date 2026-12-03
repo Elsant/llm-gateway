@@ -60,6 +60,9 @@ func collectStream(t *testing.T, ch <-chan gateway.Chunk) ([]string, error) {
 				}
 				return texts, c.Err
 			}
+			if c.End != nil {
+				continue // metadata; TestStream_EndCarriesUsage checks it
+			}
 			texts = append(texts, c.Text)
 		case <-timeout:
 			t.Fatal("stream not closed")
@@ -129,7 +132,7 @@ func TestReadStream(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var got []string
-			err := readStream(strings.NewReader(tt.body), func(s string) bool {
+			_, err := readStream(strings.NewReader(tt.body), func(s string) bool {
 				got = append(got, s)
 				return true
 			})
@@ -153,7 +156,7 @@ func TestReadStream(t *testing.T) {
 func TestReadStream_StopsWhenEmitReturnsFalse(t *testing.T) {
 	body := sse("content_block_delta", delta("a"), "content_block_delta", delta("b"), "message_stop", evStop)
 	var got []string
-	err := readStream(strings.NewReader(body), func(s string) bool {
+	_, err := readStream(strings.NewReader(body), func(s string) bool {
 		got = append(got, s)
 		return false
 	})
@@ -185,6 +188,37 @@ func TestStream(t *testing.T) {
 	got, err := collectStream(t, ch)
 	if err != nil || !slices.Equal(got, []string{"Hi", " there"}) {
 		t.Errorf("got %q, %v; want [Hi  there], nil", got, err)
+	}
+}
+
+func TestReadStream_End(t *testing.T) {
+	body := sse("message_start", evStart, "content_block_delta", delta("Hi"),
+		"message_delta", evMsgDelta, "message_stop", evStop)
+	end, err := readStream(strings.NewReader(body), func(string) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := gateway.Response{Model: "claude-opus-5-5", StopReason: "end_turn", Usage: gateway.Usage{InputTokens: 5, OutputTokens: 3}}
+	if end != want {
+		t.Errorf("end = %+v, want %+v (input from message_start, output total from message_delta)", end, want)
+	}
+}
+
+func TestStream_EndCarriesUsage(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, sse("message_start", evStart, "content_block_delta", delta("Hi"),
+			"message_delta", evMsgDelta, "message_stop", evStop))
+	})
+	ch, err := c.Stream(context.Background(), userRequest("hi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last gateway.Chunk
+	for chunk := range ch {
+		last = chunk
+	}
+	if last.End == nil || last.End.Usage != (gateway.Usage{InputTokens: 5, OutputTokens: 3}) {
+		t.Errorf("last chunk = %+v, want End with usage 5/3", last)
 	}
 }
 

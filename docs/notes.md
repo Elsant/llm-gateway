@@ -533,3 +533,78 @@ Checkpoint (from the 8-week plan), to tick off honestly by hand:
   (table in day 16).
 - [ ] Find a goroutine leak in someone else's code (day 19 and 20 list the
   three usual shapes).
+
+## Day 22: HTTP server on the standard library
+
+### Project: `cmd/server` + `internal/httpapi`
+`POST /v1/messages` in front of any `gateway.Provider`, plain JSON or SSE.
+
+    curl -s localhost:8080/v1/messages -H 'Content-Type: application/json' \
+      -d '{"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}], "stream": true}'
+
+- **Router: stdlib.** Since Go 1.22 `ServeMux` matches methods and
+  wildcards (`"POST /v1/messages"`, `"GET /items/{id}"`). Its own 404/405
+  are plain text, so catch-all routes (`"/v1/messages"` without a method,
+  `"/"`) answer in the JSON error shape. A pattern with a method is more
+  specific than the same path without one, so POST still reaches the
+  handler. No chi needed; its middleware has the same
+  `func(http.Handler) http.Handler` shape, so switching later is cheap.
+  (Reading chi's source is still on the week's list.)
+- **Middleware is a function**, `chain(h, a, b) == a(b(h))`: request ID
+  (client's `X-Request-ID` if it matches `[A-Za-z0-9._-]{1,64}`, it ends up
+  in logs), one slog line per request, panic recovery into a JSON 500
+  (re-panics `http.ErrAbortHandler`, the documented abort signal).
+- **Wrapping `ResponseWriter` breaks optional interfaces.** The logging
+  wrapper hides `http.Flusher`, and a `w.(http.Flusher)` assertion fails
+  silently: the stream is buffered until the end. Fix: the wrapper has
+  `Unwrap()`, and the handler flushes through `http.NewResponseController(w)`,
+  which follows `Unwrap` chains. Test checks `rec.Flushed`.
+- **Strict JSON in:** `MaxBytesReader` (1 MiB, 413), `DisallowUnknownFields`
+  (`max_token` typo is a 400, not a silently ignored field), a second
+  `Decode` must hit `io.EOF` (no trailing garbage), and decoder errors are
+  rewritten for clients (`field "max_tokens" must be a number, got string`).
+  "Unknown field" has no typed error in `encoding/json`: string prefix
+  match, with a comment.
+- **`Content-Type: application/json` is required**, not only checked when
+  present (`mime.ParseMediaType`, exact match, else 415). A browser sends a
+  cross-site POST without a CORS preflight only for form types,
+  `text/plain` or no type (a `Blob` body); requiring JSON closes that CSRF
+  path. Found by an automated security review of the day's commit.
+- **Listens on `127.0.0.1:8080` by default:** with no API keys yet, an open
+  port means anyone spends the gateway's provider key.
+- **One error shape out:** `{"error": {"type", "message", "fields"}}`.
+  Validation reports every field at once (`messages[1].role: ...`).
+- **Provider errors -> status:** 429 stays 429 (ours or upstream), upstream
+  400 is the client's (passed on), upstream 401 means *the gateway's* key
+  is wrong, so 502, timeout 504, rest 502. Upstream messages go to the
+  log, not to the client.
+- **SSE:** errors before the first byte are a normal JSON response with a
+  real status; after the 200 they become an `event: error` and the stream
+  ends. `event: done` marks a complete stream, so a client can tell "done"
+  from "connection dropped".
+- **goleak found a real bug:** after an error chunk the handler returned
+  without draining the channel, and the producer stayed blocked in `Send`.
+  In production `net/http` cancels `r.Context()` after the handler returns,
+  so it would have cleaned up "eventually". Now the handler derives its own
+  ctx and `defer cancel()`s it: the producer stops the moment we stop
+  reading, not whenever the server gets to it.
+- `internal/provider/registry`: the `-provider` name switch moved out of
+  the CLI so both binaries share it.
+
+### `http.Server` timeouts
+| Field | Value | Why |
+|---|---|---|
+| `ReadHeaderTimeout` | 5s | slowloris: headers trickled byte by byte hold a goroutine forever |
+| `ReadTimeout` | 30s | whole body; prompts are small |
+| `IdleTimeout` | 2m | idle keep-alive connections |
+| `WriteTimeout` | none | it is a deadline for the *whole* response; an SSE stream lasts minutes. Replaced by a per-request `context.WithTimeout` (`-request-timeout`, 2m). `http.TimeoutHandler` is no good either: it buffers the response |
+
+### Graceful shutdown
+`signal.NotifyContext(SIGINT, SIGTERM)` -> `srv.Shutdown(ctx with 30s)`:
+closes the listener, waits for in-flight requests. **It does not cancel
+them**, so a long stream would hold it for the full timeout; then
+`srv.Close()` drops the connections, which cancels their contexts and the
+provider calls with them. `Serve` returns `http.ErrServerClosed` right away
+when `Shutdown` starts; `run` waits for `Shutdown` itself, not for that.
+Tested end to end: `run` on `127.0.0.1:0`, a real POST, cancel, `run`
+returns nil and the port is closed.

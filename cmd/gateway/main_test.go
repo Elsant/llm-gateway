@@ -2,14 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
-	"strings"
 	"testing"
 
 	"github.com/elsant/llm-gateway/internal/config"
 	"github.com/elsant/llm-gateway/internal/gateway"
 	"github.com/elsant/llm-gateway/internal/hedge"
+	"github.com/elsant/llm-gateway/internal/provider/registry"
 )
 
 func TestDescribeError(t *testing.T) {
@@ -67,36 +68,17 @@ func TestDescribeError(t *testing.T) {
 }
 
 func TestNewProvider(t *testing.T) {
-	tests := []struct {
-		name      string
-		cfg       config.Config
-		wantErr   string // empty = success
-		wantHedge bool
-	}{
-		{"anthropic with key", config.Config{Providers: []string{"anthropic"}, AnthropicAPIKey: "sk-test"}, "", false},
-		{"anthropic without key", config.Config{Providers: []string{"anthropic"}}, "ANTHROPIC_API_KEY is not set", false},
-		{"echo needs no key", config.Config{Providers: []string{"echo"}}, "", false},
-		{"unknown provider", config.Config{Providers: []string{"openai"}}, `unknown -provider "openai"`, false},
-		{"several providers are hedged", config.Config{Providers: []string{"anthropic", "echo"}, AnthropicAPIKey: "sk-test"}, "", true},
-		{"one bad name fails the list", config.Config{Providers: []string{"echo", "openai"}}, `unknown -provider "openai"`, false},
-		{"no providers", config.Config{}, "no -provider given", false},
+	// The name -> provider table is tested in internal/provider/registry;
+	// here only that the CLI config reaches it.
+	p, err := newProvider(config.Config{Providers: []string{"anthropic", "echo"}, AnthropicAPIKey: "sk-test"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			p, err := newProvider(tt.cfg)
-			if tt.wantErr == "" {
-				if err != nil || p == nil {
-					t.Fatalf("got (%v, %v), want a provider", p, err)
-				}
-				if _, isHedge := p.(*hedge.Provider); isHedge != tt.wantHedge {
-					t.Errorf("provider = %T, want hedge: %v", p, tt.wantHedge)
-				}
-				return
-			}
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Errorf("err = %v, want it to contain %q", err, tt.wantErr)
-			}
-		})
+	if _, ok := p.(*hedge.Provider); !ok {
+		t.Errorf("provider = %T, want *hedge.Provider", p)
+	}
+	if _, err := newProvider(config.Config{Providers: []string{"anthropic"}}); !errors.Is(err, registry.ErrNoAPIKey) {
+		t.Errorf("err = %v, want registry.ErrNoAPIKey", err)
 	}
 }
 

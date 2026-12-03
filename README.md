@@ -92,11 +92,14 @@ each followed by the HTTP status, `error.type` and `error.message` from the API.
 
 ```
 cmd/gateway/                     CLI entrypoint: wires config, provider and output
+cmd/server/                      HTTP server entrypoint: flags, http.Server timeouts, graceful shutdown
+internal/httpapi/                HTTP API: POST /v1/messages (JSON and SSE), middleware, error format
 internal/config/                 flags + environment -> Config
 internal/gateway/                Provider interface, Request/Response, APIError and sentinel errors
 internal/provider/anthropic/     Anthropic client implementing gateway.Provider
 internal/provider/anthropic/api/ Messages API wire types
 internal/provider/echo/          fake provider that echoes the prompt (tests, -provider=echo)
+internal/provider/registry/      -provider names -> gateway.Provider, shared by both binaries
 internal/hedge/                  hedged requests: a Provider that races several providers, first success wins
 internal/ratelimit/              per-client token-bucket rate limiting, Provider middleware
 internal/usage/                  per-client request and token counter, safe for concurrent use
@@ -108,6 +111,24 @@ examples/workerpool/             learning experiment: worker pool with graceful 
 
 `internal/gateway` is the consumer-side contract; everything under
 `internal/provider/` implements it. Provider packages never import each other.
+
+## HTTP server
+
+```bash
+go run ./cmd/server -provider echo           # or anthropic (needs ANTHROPIC_API_KEY)
+curl -s localhost:8080/v1/messages -H 'Content-Type: application/json' \
+  -d '{"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}'
+```
+
+`POST /v1/messages` takes `model` (optional, defaults to `-model`), `max_tokens`,
+`system`, `messages` (`role` + string `content`, last one from `user`) and
+`stream`. With `"stream": true` the reply is server-sent events: `delta`
+(`{"text": ...}`), then `done`, or `error` if the provider fails mid-stream.
+Errors always look like `{"error": {"type": "...", "message": "...", "fields": {...}}}`.
+`Content-Type: application/json` is required. `GET /healthz` returns
+`{"status":"ok"}`. Flags: `-addr` (default `127.0.0.1:8080`), `-provider`, `-model`,
+`-hedge-delay`, `-request-timeout`, `-shutdown-timeout`. SIGINT/SIGTERM shut
+down gracefully.
 
 ## Development
 

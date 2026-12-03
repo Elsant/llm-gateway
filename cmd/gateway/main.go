@@ -16,9 +16,7 @@ import (
 
 	"github.com/elsant/llm-gateway/internal/config"
 	"github.com/elsant/llm-gateway/internal/gateway"
-	"github.com/elsant/llm-gateway/internal/hedge"
-	"github.com/elsant/llm-gateway/internal/provider/anthropic"
-	"github.com/elsant/llm-gateway/internal/provider/echo"
+	"github.com/elsant/llm-gateway/internal/provider/registry"
 )
 
 // Exit codes.
@@ -59,7 +57,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	provider, err := newProvider(cfg)
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
-		if errors.Is(err, errNoAPIKey) {
+		if errors.Is(err, registry.ErrNoAPIKey) {
 			fmt.Fprintln(stderr, "hint: create a key at https://console.anthropic.com/settings/keys and run")
 			fmt.Fprintln(stderr, "      export "+config.EnvAnthropicAPIKey+"=sk-ant-...")
 		}
@@ -115,42 +113,12 @@ func stream(ctx context.Context, provider gateway.Provider, cfg config.Config, s
 	return exitOK
 }
 
-var errNoAPIKey = errors.New(config.EnvAnthropicAPIKey + " is not set")
-
-// newProvider returns the provider selected by -provider: the provider
-// itself for one name, a hedge across them, in order, for several.
+// newProvider returns the provider selected by -provider.
 func newProvider(cfg config.Config) (gateway.Provider, error) {
-	providers := make([]gateway.Provider, 0, len(cfg.Providers))
-	for _, name := range cfg.Providers {
-		p, err := newNamedProvider(name, cfg)
-		if err != nil {
-			return nil, err
-		}
-		providers = append(providers, p)
-	}
-	switch len(providers) {
-	case 0:
-		return nil, errors.New("no -provider given")
-	case 1:
-		return providers[0], nil
-	default:
-		return &hedge.Provider{Providers: providers, Delay: cfg.HedgeDelay}, nil
-	}
-}
-
-// newNamedProvider builds one provider by its -provider name.
-func newNamedProvider(name string, cfg config.Config) (gateway.Provider, error) {
-	switch name {
-	case "anthropic":
-		if cfg.AnthropicAPIKey == "" {
-			return nil, errNoAPIKey
-		}
-		return anthropic.New(cfg.AnthropicAPIKey), nil
-	case "echo":
-		return echo.Provider{}, nil
-	default:
-		return nil, fmt.Errorf("unknown -provider %q (want anthropic or echo)", name)
-	}
+	return registry.New(cfg.Providers, registry.Options{
+		AnthropicAPIKey: cfg.AnthropicAPIKey,
+		HedgeDelay:      cfg.HedgeDelay,
+	})
 }
 
 // describeError turns an error from Provider.Complete into a message for the

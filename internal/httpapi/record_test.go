@@ -144,8 +144,39 @@ func TestRecord_StreamUsageAndClientGone(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+testKey.Plain)
 	s.Handler().ServeHTTP(&cancelAfterWrites{ResponseRecorder: httptest.NewRecorder(), n: 3, cancel: cancel}, req)
-	if got := sink.only(t); got.ErrorType != errClientClosed || got.Status != 200 {
+	got = sink.only(t)
+	if got.ErrorType != errClientClosed || got.Status != 200 {
 		t.Errorf("row after hang-up = %+v, want status 200 and %q", got, errClientClosed)
+	}
+	// No End chunk ever arrived, yet the row must not say "free": prompt
+	// "one two three" is 13 bytes -> 4 tokens; some "x" deltas were sent.
+	if got.InputTokens != 4 || got.OutputTokens < 1 {
+		t.Errorf("abandoned stream usage = %d/%d, want an estimate, not zero", got.InputTokens, got.OutputTokens)
+	}
+}
+
+func TestRecord_BillsRequestedModelWhenAnswerIsUnknown(t *testing.T) {
+	// The provider answers with a model ID missing from the table (say, a
+	// dated snapshot). The request passed the allowlist as claude-opus-5-5,
+	// so it is billed at that rate rather than recorded as free.
+	s, sink := newLoggedServer(fixed("claude-opus-5-5-20261201", gateway.Usage{InputTokens: 10, OutputTokens: 10}))
+	do(t, s.Handler(), http.MethodPost, "/v1/messages", validBody)
+	if got := sink.only(t); got.Model != "claude-opus-5-5-20261201" || got.CostMicroUSD != 10*4+10*20 {
+		t.Errorf("row = %+v, want the answered model logged and the requested model's price", got)
+	}
+}
+
+func TestRecord_UnbilledIsLoudlyLogged(t *testing.T) {
+	s, _ := newLoggedServer(echo.Provider{})
+	s.Prices = pricing.Table{} // nothing has a price
+	var logs strings.Builder
+	s.Logger = newTextLogger(&logs)
+	o := &outcome{requested: "a", model: "b", usage: gateway.Usage{InputTokens: 1}}
+	if c := s.cost(context.Background(), o); c != 0 {
+		t.Errorf("cost = %d", c)
+	}
+	if !strings.Contains(logs.String(), "request not billed") {
+		t.Errorf("unpriced served request not logged:\n%s", logs.String())
 	}
 }
 

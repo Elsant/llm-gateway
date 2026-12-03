@@ -102,7 +102,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := body.toGateway(s.DefaultModel)
-	o.model, o.stream = req.Model, body.Stream
+	o.requested, o.model, o.stream = req.Model, req.Model, body.Stream
 	if err := body.validate(); err != nil {
 		err.write(w)
 		return
@@ -176,7 +176,24 @@ func (s *Server) streamMessages(w http.ResponseWriter, r *http.Request, req gate
 		return rc.Flush() == nil
 	}
 
-	var end *gateway.Response
+	var (
+		end  *gateway.Response
+		sent int // bytes of text delivered, for the estimate below
+	)
+	// clientGone bills a stream the client abandoned. Usage arrives only
+	// with the End chunk, which never comes once we stop reading (and we
+	// must stop: draining would keep the provider generating, and billing,
+	// for nobody). So the row gets an estimate: the prompt for input, what
+	// was sent for output.
+	clientGone := func() {
+		o.errType = errClientClosed
+		var prompt int
+		for _, m := range req.Messages {
+			prompt += len(m.Text)
+		}
+		prompt += len(req.System)
+		o.usage = gateway.Usage{InputTokens: estimateTokens(prompt), OutputTokens: estimateTokens(sent)}
+	}
 	for chunk := range chunks {
 		switch {
 		case chunk.Err != nil:
@@ -189,15 +206,16 @@ func (s *Server) streamMessages(w http.ResponseWriter, r *http.Request, req gate
 			end = chunk.End
 		default:
 			if !send("delta", map[string]string{"text": chunk.Text}) {
-				o.errType = errClientClosed // tokens were still generated and are billed
+				clientGone()
 				return
 			}
+			sent += len(chunk.Text)
 		}
 	}
 	// The channel also closes without an error chunk when ctx is done; then
 	// the client is gone and there is no one to tell.
 	if r.Context().Err() != nil {
-		o.errType = errClientClosed
+		clientGone()
 		return
 	}
 	done := messageResponse{}

@@ -728,14 +728,23 @@ JSON, unknown model) cost no token.
   (400 with the supported list), so a client can't pick a model the
   gateway can't bill.
 - Hedged requests are billed for the model that **answered** (`resp.Model`),
-  not the one requested.
+  not the one requested. If the answered ID has no price (a dated snapshot,
+  say), the requested model's price applies, since that one passed the
+  allowlist; if neither has one, an error is logged. A served request is
+  never recorded as free without a trace.
 - **Streaming usage:** `gateway.Chunk` got an `End *Response` on its last
   chunk. Anthropic's stream carries `input_tokens` in `message_start` and
   the running `output_tokens` total in `message_delta`; the fallback copies
   them from `Complete`. The SSE `done` event now includes model, stop
   reason and usage.
 - A client that hangs up mid-stream: the row is still written (status 200,
-  type `client_closed`), because tokens were generated and paid for.
+  type `client_closed`), because tokens were generated and paid for. Usage
+  only arrives with the End chunk, which never comes once we stop reading,
+  and we *must* stop (draining would keep the provider generating for
+  nobody). So the row gets an **estimate**: ~4 bytes per token of the
+  prompt for input, of the text actually sent for output. First version
+  recorded zero here, which meant "hang up before `done` and it's free";
+  the automated security review caught it.
 - **`context.WithoutCancel`** (Go 1.21): the insert runs after the client
   may be gone, so `r.Context()` can be canceled; `WithoutCancel` keeps its
   values (request ID) and drops the cancellation, and a 5 s timeout puts a

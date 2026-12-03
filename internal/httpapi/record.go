@@ -21,11 +21,12 @@ const recordTimeout = 5 * time.Second
 // outcome collects what the request log needs while the handler runs.
 // Handlers fill it in; record turns it into a row when the handler returns.
 type outcome struct {
-	start   time.Time
-	model   string // requested (after the default); replaced by the provider's answer
-	stream  bool
-	usage   gateway.Usage
-	errType string // set where the handler knows it better than the status does
+	start     time.Time
+	requested string // the model that passed the allowlist
+	model     string // requested, replaced by the provider's answer
+	stream    bool
+	usage     gateway.Usage
+	errType   string // set where the handler knows it better than the status does
 }
 
 // served notes the model and usage of a successful answer.
@@ -52,7 +53,7 @@ func (s *Server) record(r *http.Request, rec *statusRecorder, o *outcome) {
 	if errType == "" && status >= 400 {
 		errType = errorTypeFor(status)
 	}
-	cost, _ := s.Prices.Cost(o.model, o.usage) // unknown model (or no table): 0
+	cost := s.cost(r.Context(), o)
 
 	// The client may be gone and r.Context() canceled; the row must still
 	// be written. WithoutCancel keeps the values (request ID) but drops the
@@ -75,6 +76,33 @@ func (s *Server) record(r *http.Request, rec *statusRecorder, o *outcome) {
 	if err != nil {
 		s.logger().ErrorContext(ctx, "request log insert failed", "request_id", RequestID(ctx), "err", err)
 	}
+}
+
+// cost prices o's usage. It tries the model that answered (a hedge may
+// have answered with a cheaper one), then the model that passed the
+// allowlist. A served request is never silently recorded as free: if
+// neither has a price, that is logged as an error.
+func (s *Server) cost(ctx context.Context, o *outcome) int64 {
+	if s.Prices == nil {
+		return 0 // tests without a price table
+	}
+	if c, ok := s.Prices.Cost(o.model, o.usage); ok {
+		return c
+	}
+	c, ok := s.Prices.Cost(o.requested, o.usage)
+	if !ok && o.usage != (gateway.Usage{}) {
+		s.logger().ErrorContext(ctx, "request not billed: no price for the model",
+			"request_id", RequestID(ctx), "answered", o.model, "requested", o.requested)
+	}
+	return c
+}
+
+// estimateTokens guesses a token count from text, about 4 bytes per token
+// for English. Used only when a stream is cut off before the provider
+// reported usage: the tokens were generated and paid for upstream, and an
+// estimate is closer to the truth than zero.
+func estimateTokens(bytes int) int {
+	return (bytes + 3) / 4
 }
 
 // errorTypeFor names the error type of a status written without one known

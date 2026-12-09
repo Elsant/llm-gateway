@@ -23,6 +23,7 @@ const (
 	errMethodNotAllowed = "method_not_allowed"
 	errTooLarge         = "request_too_large"
 	errRateLimited      = "rate_limited"
+	errBudgetExceeded   = "budget_exceeded"
 	errUpstream         = "upstream_error"
 	errUpstreamTimeout  = "upstream_timeout"
 	errInternal         = "internal_error"

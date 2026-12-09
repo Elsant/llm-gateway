@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"testing"
 	"time"
@@ -175,5 +176,49 @@ func TestOpen_BadURL(t *testing.T) {
 	}
 	if _, err := store.Open(ctx, "::not a url"); err == nil {
 		t.Error("Open accepted a malformed URL")
+	}
+}
+
+func TestBudgetAndSpend(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := storetest.New(t)
+	c, _, createErr := s.CreateClientWithKey(ctx, "acme", "lgw_test", hash("budget"))
+	if createErr != nil {
+		t.Fatal(createErr)
+	}
+	if c.MonthlyBudget.Valid {
+		t.Errorf("new client has a budget: %+v", c.MonthlyBudget)
+	}
+
+	if err := s.SetMonthlyBudget(ctx, "acme", sql.Null[int64]{V: 5_000_000, Valid: true}); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := s.ActiveKeyByHash(ctx, hash("budget"))
+	if err != nil || owner.MonthlyBudget != (sql.Null[int64]{V: 5_000_000, Valid: true}) {
+		t.Fatalf("budget not loaded with the key: %+v, %v", owner, err)
+	}
+	if err := s.SetMonthlyBudget(ctx, "nobody", sql.Null[int64]{}); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("unknown client: %v", err)
+	}
+
+	before := time.Now().Add(-time.Minute)
+	for _, cost := range []int64{1_000, 2_500} {
+		if err := s.LogRequest(ctx, store.RequestLog{ClientID: c.ID, RequestID: "r", Model: "m", Status: 200, CostMicroUSD: cost}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if spent, err := s.ClientSpend(ctx, c.ID, before); err != nil || spent != 3_500 {
+		t.Errorf("spend = %d, %v; want 3500", spent, err)
+	}
+	if spent, err := s.ClientSpend(ctx, c.ID, time.Now().Add(time.Hour)); err != nil || spent != 0 {
+		t.Errorf("spend with no rows = %d, %v; want 0, not NULL", spent, err)
+	}
+
+	if err := s.SetMonthlyBudget(ctx, "acme", sql.Null[int64]{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.ClientByName(ctx, "acme"); got.MonthlyBudget.Valid {
+		t.Errorf("budget not removed: %+v", got.MonthlyBudget)
 	}
 }

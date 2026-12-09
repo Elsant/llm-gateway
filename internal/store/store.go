@@ -4,13 +4,14 @@
 // SQL lives in queries.sql and the migrations; sqlc turns it into the typed
 // code in store/db (go generate ./internal/store). This package wraps that
 // code with the gateway's own types, so callers never see pgx or pgtype:
-// NULLs become zero values or pointers, "no rows" becomes ErrNotFound.
+// NULLs become zero values or sql.Null, "no rows" becomes ErrNotFound.
 package store
 
 //go:generate sqlc generate -f ../../sqlc.yaml
 
 import (
 	"context"
+	"database/sql"
 	"embed"
 	"errors"
 	"fmt"
@@ -93,7 +94,20 @@ type Client struct {
 	ID        int64
 	Name      string
 	CreatedAt time.Time
+	// MonthlyBudget caps the client's spend per calendar month (UTC), in
+	// micro-USD. Not Valid = no cap.
+	MonthlyBudget sql.Null[int64]
 }
+
+func clientFrom(c db.Client) Client {
+	return Client{ID: c.ID, Name: c.Name, CreatedAt: c.CreatedAt, MonthlyBudget: nullInt64(c.MonthlyBudgetMicroUSD)}
+}
+
+// nullInt64 and pgInt8 convert between pgx's NULL type and the standard
+// library's generic sql.Null (Go 1.22), which callers can use without
+// importing pgx. Both are comparable values, unlike a *int64.
+func nullInt64(v pgtype.Int8) sql.Null[int64] { return sql.Null[int64]{V: v.Int64, Valid: v.Valid} }
+func pgInt8(v sql.Null[int64]) pgtype.Int8    { return pgtype.Int8{Int64: v.V, Valid: v.Valid} }
 
 // APIKey is a stored key, without its hash.
 type APIKey struct {
@@ -109,7 +123,7 @@ func (s *Store) CreateClient(ctx context.Context, name string) (Client, error) {
 	if err != nil {
 		return Client{}, wrap("create client", err)
 	}
-	return Client(c), nil
+	return clientFrom(c), nil
 }
 
 // ClientByName returns the client called name, or ErrNotFound.
@@ -118,7 +132,20 @@ func (s *Store) ClientByName(ctx context.Context, name string) (Client, error) {
 	if err != nil {
 		return Client{}, wrap("client by name", err)
 	}
-	return Client(c), nil
+	return clientFrom(c), nil
+}
+
+// SetMonthlyBudget sets or (with an invalid budget) removes the spending
+// cap of the client called name. ErrNotFound if there is no such client.
+func (s *Store) SetMonthlyBudget(ctx context.Context, name string, budget sql.Null[int64]) error {
+	n, err := s.q.SetMonthlyBudget(ctx, db.SetMonthlyBudgetParams{Budget: pgInt8(budget), Name: name})
+	if err != nil {
+		return wrap("set budget", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("set budget of %q: %w", name, ErrNotFound)
+	}
+	return nil
 }
 
 // CreateAPIKey stores a key for clientID. hash is the key's SHA-256;
@@ -146,7 +173,7 @@ func (s *Store) CreateClientWithKey(ctx context.Context, name, prefix string, ha
 		if err != nil {
 			return wrap("create client", err)
 		}
-		c = Client(row)
+		c = clientFrom(row)
 		key, err := q.CreateAPIKey(ctx, db.CreateAPIKeyParams{ClientID: c.ID, Prefix: prefix, Hash: hash})
 		if err != nil {
 			return wrap("create api key", err)
@@ -165,6 +192,9 @@ type KeyOwner struct {
 	KeyID      int64
 	ClientID   int64
 	ClientName string
+	// MonthlyBudget is the client's cap (see Client), loaded with the key
+	// so the budget check costs no extra query when there is no cap.
+	MonthlyBudget sql.Null[int64]
 }
 
 // ActiveKeyByHash finds a non-revoked key by its hash, or ErrNotFound.
@@ -173,7 +203,8 @@ func (s *Store) ActiveKeyByHash(ctx context.Context, hash []byte) (KeyOwner, err
 	if err != nil {
 		return KeyOwner{}, wrap("key by hash", err)
 	}
-	return KeyOwner{KeyID: row.ID, ClientID: row.ClientID, ClientName: row.ClientName}, nil
+	return KeyOwner{KeyID: row.ID, ClientID: row.ClientID, ClientName: row.ClientName,
+		MonthlyBudget: nullInt64(row.MonthlyBudgetMicroUSD)}, nil
 }
 
 // RevokeAPIKey revokes a key. ErrNotFound if there is no active key with
@@ -266,6 +297,13 @@ func (s *Store) ClientUsage(ctx context.Context, clientID int64, since time.Time
 		return Usage{}, wrap("client usage", err)
 	}
 	return Usage(row), nil
+}
+
+// ClientSpend sums clientID's cost, in micro-USD, of requests made at or
+// after since.
+func (s *Store) ClientSpend(ctx context.Context, clientID int64, since time.Time) (int64, error) {
+	spent, err := s.q.ClientSpend(ctx, db.ClientSpendParams{ClientID: clientID, Since: since})
+	return spent, wrap("client spend", err)
 }
 
 // wrap adds context to err and translates the Postgres errors callers

@@ -20,9 +20,10 @@ type APIKey struct {
 }
 
 type Client struct {
-	ID        int64
-	Name      string
-	CreatedAt time.Time
+	ID                    int64
+	Name                  string
+	CreatedAt             time.Time
+	MonthlyBudgetMicroUSD pgtype.Int8
 }
 
 type Request struct {

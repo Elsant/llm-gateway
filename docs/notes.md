@@ -777,3 +777,58 @@ migrated schema (pgx passes unknown URL parameters as session settings), so
 `cmd/server` and `cmd/gatewayctl` are tested end to end: real server on
 `127.0.0.1:0`, real Postgres, a key created through the store, a request
 with it, a 401 without it, the row in `requests` afterwards.
+
+## Day 25: monthly budgets per client
+
+The plan's "token budgets", done as money: a monthly cap in micro-USD.
+Tokens of different models cost different amounts, so a cap in tokens is
+either too loose for Fable or too tight for Haiku; dollars are what a
+budget owner actually cares about.
+
+### Schema: migration 00002
+- `clients.monthly_budget_micro_usd bigint NULL CHECK (>= 0)`. NULL = no
+  cap, 0 = suspended. Adding a nullable column without a default is a
+  metadata-only change in Postgres: no table rewrite, no long lock.
+- The check sums this month's `cost_micro_usd` on every request of a client
+  with a budget. The `(client_id, created_at DESC)` index was recreated
+  with `INCLUDE (cost_micro_usd)`: the sum becomes an index-only scan that
+  never reads the table. Same key, so the listing query still uses it.
+  On a busy production table this would be `CREATE INDEX CONCURRENTLY`
+  under a new name, then drop the old one; goose would need
+  `-- +goose NO TRANSACTION` for that, since CONCURRENTLY can't run inside
+  a transaction.
+- Still a sum per request, growing with the month. When that hurts: a
+  per-client monthly counter updated with the insert, or a rollup by a
+  background worker (week 7). Measure first (week 6).
+
+### NULL in Go: `sql.Null[int64]`
+`database/sql` has a generic `Null[T]` since Go 1.22. The store converts
+`pgtype.Int8` to it, so callers don't import pgx, and unlike `*int64` it is
+a comparable value: `KeyOwner` still works with `==` in tests. The budget is
+loaded by the same query as the API key, so clients without one pay no
+extra query.
+
+### Enforcement (`httpapi/budget.go`)
+- After the allowlist, before the provider: `ClientSpend(client, start of
+  month UTC) >= budget` -> **402 `budget_exceeded`**, with the budget, the
+  spend and the reset time in the message. Not 429: retrying in a few
+  seconds won't help.
+- **Soft cap**, on purpose. Cost is known only after the response, so
+  requests already in flight finish and may overshoot by what a client's
+  concurrent requests cost (the rate limit bounds that). A hard cap would
+  reserve the worst case (`max_tokens` at the output price) up front and
+  settle afterwards: a ledger with holds, too much for a monthly budget.
+- **Fails closed:** a store error is a 500, and a server wired without a
+  `SpendReader` refuses clients that have a budget instead of serving them
+  unchecked. A forgotten dependency must not lift a spending cap.
+- Calendar month in **UTC**: one definition for the server, the SQL and
+  `gatewayctl`, whatever the server's time zone. Test: 23:30 on November 30
+  in New York is already December.
+
+### Money as text: `pricing.ParseUSD`
+`gatewayctl set-budget acme 25.50` parses decimal text into micro-USD
+(`strings.Cut` at the dot, pad the fraction to 6 digits), never through
+`float64`: `0.1` has no exact binary form. A fuzz test checks the round trip
+`ParseUSD(FormatUSD(x)) == x` and that nothing parses negative.
+`FormatUSD` moved to `pricing` from `gatewayctl`, now that the server's 402
+message prints money too.

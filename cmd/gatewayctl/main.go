@@ -7,6 +7,7 @@
 //	gatewayctl [-database-url URL] create-client NAME   # client + first key
 //	gatewayctl [-database-url URL] create-key CLIENT    # another key
 //	gatewayctl [-database-url URL] revoke-key KEY_ID
+//	gatewayctl [-database-url URL] set-budget CLIENT USD|none
 //	gatewayctl [-database-url URL] usage [-since 24h] CLIENT
 //
 // The database URL defaults to $DATABASE_URL. A new key is printed once and
@@ -15,6 +16,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
@@ -25,6 +27,7 @@ import (
 	"time"
 
 	"github.com/elsant/llm-gateway/internal/auth"
+	"github.com/elsant/llm-gateway/internal/pricing"
 	"github.com/elsant/llm-gateway/internal/store"
 )
 
@@ -35,6 +38,8 @@ commands:
   create-client NAME    create a client and its first API key
   create-key CLIENT     create another API key for CLIENT
   revoke-key KEY_ID     revoke an API key
+  set-budget CLIENT USD|none
+                        cap CLIENT's spend per calendar month (UTC), e.g. 25.50
   usage [-since 24h] CLIENT
                         requests, tokens and cost of CLIENT
 `
@@ -142,6 +147,28 @@ func dispatch(ctx context.Context, st *store.Store, cmd string, args []string, s
 		fmt.Fprintf(stdout, "key %d revoked\n", id)
 		return nil
 
+	case "set-budget":
+		if len(args) != 2 {
+			return usageError("set-budget takes CLIENT and an amount in USD, or none")
+		}
+		var budget sql.Null[int64]
+		if args[1] != "none" {
+			micro, err := pricing.ParseUSD(args[1])
+			if err != nil {
+				return usageError("budget: " + err.Error())
+			}
+			budget = sql.Null[int64]{V: micro, Valid: true}
+		}
+		if err := st.SetMonthlyBudget(ctx, args[0], budget); err != nil {
+			return clientErr(args[0], err)
+		}
+		if budget.Valid {
+			fmt.Fprintf(stdout, "client %s: monthly budget %s\n", args[0], pricing.FormatUSD(budget.V))
+		} else {
+			fmt.Fprintf(stdout, "client %s: no monthly budget\n", args[0])
+		}
+		return nil
+
 	case "usage":
 		fs := flag.NewFlagSet("usage", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
@@ -158,7 +185,17 @@ func dispatch(ctx context.Context, st *store.Store, cmd string, args []string, s
 			return err
 		}
 		fmt.Fprintf(stdout, "client %s, last %s:\n  requests      %d\n  input tokens  %d\n  output tokens %d\n  cost          %s\n",
-			c.Name, *since, u.Requests, u.InputTokens, u.OutputTokens, formatUSD(u.CostMicroUSD))
+			c.Name, *since, u.Requests, u.InputTokens, u.OutputTokens, pricing.FormatUSD(u.CostMicroUSD))
+		if c.MonthlyBudget.Valid {
+			now := time.Now().UTC()
+			month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+			spent, err := st.ClientSpend(ctx, c.ID, month)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(stdout, "  budget        %s per month, %s spent since %s\n",
+				pricing.FormatUSD(c.MonthlyBudget.V), pricing.FormatUSD(spent), month.Format("2006-01-02"))
+		}
 		return nil
 
 	default:
@@ -175,9 +212,4 @@ func clientErr(name string, err error) error {
 
 func printKey(w io.Writer, client string, keyID int64, plain string) {
 	fmt.Fprintf(w, "client %s, key id %d:\n\n  %s\n\nStore it now: it is not kept and can't be shown again.\n", client, keyID, plain)
-}
-
-// formatUSD prints micro-USD as dollars with 6 decimals: exact, no float.
-func formatUSD(micro int64) string {
-	return fmt.Sprintf("$%d.%06d", micro/1_000_000, micro%1_000_000)
 }

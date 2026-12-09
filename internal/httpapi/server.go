@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/elsant/llm-gateway/internal/gateway"
 	"github.com/elsant/llm-gateway/internal/pricing"
@@ -29,11 +30,17 @@ type Server struct {
 	Prices pricing.Table
 	// Log receives one row per authenticated request. nil = not logged.
 	Log RequestLogger
+	// Spend reads month-to-date spend for clients with a budget. If it is
+	// nil, a client with a budget is refused (500) rather than served
+	// without a check: a forgotten dependency must not lift a spending cap.
+	Spend SpendReader
 	// Health, if set, is checked by GET /healthz (the database ping).
 	Health func(context.Context) error
 	// DefaultModel is used when a request has no "model".
 	DefaultModel string
 	Logger       *slog.Logger
+
+	now func() time.Time // tests freeze the clock; nil = time.Now
 }
 
 // Handler returns the routes wrapped in the middleware chain.

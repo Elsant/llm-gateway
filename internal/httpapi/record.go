@@ -111,6 +111,8 @@ func errorTypeFor(status int) string {
 	switch status {
 	case http.StatusUnauthorized:
 		return errUnauthorized
+	case http.StatusPaymentRequired:
+		return errBudgetExceeded
 	case http.StatusRequestEntityTooLarge:
 		return errTooLarge
 	case http.StatusTooManyRequests:

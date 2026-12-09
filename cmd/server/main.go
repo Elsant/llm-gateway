@@ -113,6 +113,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, logger 
 		Provider:     provider,
 		Keys:         st,
 		Log:          st,
+		Spend:        st,
 		Health:       st.Ping,
 		Prices:       pricing.Default,
 		DefaultModel: cfg.model,

@@ -8,14 +8,19 @@ RETURNING *;
 -- name: GetClientByName :one
 SELECT * FROM clients WHERE name = $1;
 
+-- name: SetMonthlyBudget :execrows
+-- NULL removes the cap.
+UPDATE clients SET monthly_budget_micro_usd = sqlc.narg(budget)
+WHERE name = sqlc.arg(name);
+
 -- name: CreateAPIKey :one
 INSERT INTO api_keys (client_id, prefix, hash) VALUES ($1, $2, $3)
 RETURNING id, client_id, prefix, created_at;
 
 -- name: GetActiveAPIKeyByHash :one
 -- The lookup on every authenticated request: one indexed probe (hash is
--- UNIQUE) and the client name for logs.
-SELECT k.id, k.client_id, c.name AS client_name
+-- UNIQUE), the client name for logs and the budget for the spend check.
+SELECT k.id, k.client_id, c.name AS client_name, c.monthly_budget_micro_usd
 FROM api_keys k
 JOIN clients c ON c.id = k.client_id
 WHERE k.hash = $1 AND k.revoked_at IS NULL;
@@ -43,5 +48,12 @@ SELECT
     COALESCE(sum(input_tokens), 0)::bigint   AS input_tokens,
     COALESCE(sum(output_tokens), 0)::bigint  AS output_tokens,
     COALESCE(sum(cost_micro_usd), 0)::bigint AS cost_micro_usd
+FROM requests
+WHERE client_id = sqlc.arg(client_id) AND created_at >= sqlc.arg(since);
+
+-- name: ClientSpend :one
+-- The budget check on every request with a budget: an index-only scan of
+-- requests_client_created_idx (cost_micro_usd is INCLUDEd there).
+SELECT COALESCE(sum(cost_micro_usd), 0)::bigint AS cost_micro_usd
 FROM requests
 WHERE client_id = sqlc.arg(client_id) AND created_at >= sqlc.arg(since);

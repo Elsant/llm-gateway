@@ -112,10 +112,26 @@ func TestMigrateCommand(t *testing.T) {
 	}
 }
 
-func TestFormatUSD(t *testing.T) {
-	for micro, want := range map[int64]string{0: "$0.000000", 1: "$0.000001", 24_000_000: "$24.000000", 1_234_567: "$1.234567"} {
-		if got := formatUSD(micro); got != want {
-			t.Errorf("formatUSD(%d) = %q, want %q", micro, got, want)
-		}
+func TestSetBudget(t *testing.T) {
+	dbURL := storetest.NewURL(t)
+	ctlOut(t, dbURL, "create-client", "acme")
+
+	if out := ctlOut(t, dbURL, "set-budget", "acme", "25.5"); !strings.Contains(out, "$25.500000") {
+		t.Errorf("set-budget: %q", out)
+	}
+	if out := ctlOut(t, dbURL, "usage", "acme"); !strings.Contains(out, "budget        $25.500000 per month, $0.000000 spent") {
+		t.Errorf("usage with a budget:\n%s", out)
+	}
+	if out := ctlOut(t, dbURL, "set-budget", "acme", "none"); !strings.Contains(out, "no monthly budget") {
+		t.Errorf("set-budget none: %q", out)
+	}
+	if out := ctlOut(t, dbURL, "usage", "acme"); strings.Contains(out, "budget") {
+		t.Errorf("budget still shown after removal:\n%s", out)
+	}
+	if c, _, stderr := ctl(t, dbURL, "set-budget", "acme", "-5"); c != 2 || !strings.Contains(stderr, "non-negative") {
+		t.Errorf("negative budget: %d %q", c, stderr)
+	}
+	if c, _, stderr := ctl(t, dbURL, "set-budget", "nobody", "5"); c != 1 || !strings.Contains(stderr, `no client "nobody"`) {
+		t.Errorf("unknown client: %d %q", c, stderr)
 	}
 }

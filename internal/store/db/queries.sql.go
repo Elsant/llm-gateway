@@ -12,6 +12,26 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const clientSpend = `-- name: ClientSpend :one
+SELECT COALESCE(sum(cost_micro_usd), 0)::bigint AS cost_micro_usd
+FROM requests
+WHERE client_id = $1 AND created_at >= $2
+`
+
+type ClientSpendParams struct {
+	ClientID int64
+	Since    time.Time
+}
+
+// The budget check on every request with a budget: an index-only scan of
+// requests_client_created_idx (cost_micro_usd is INCLUDEd there).
+func (q *Queries) ClientSpend(ctx context.Context, arg ClientSpendParams) (int64, error) {
+	row := q.db.QueryRow(ctx, clientSpend, arg.ClientID, arg.Since)
+	var cost_micro_usd int64
+	err := row.Scan(&cost_micro_usd)
+	return cost_micro_usd, err
+}
+
 const clientUsage = `-- name: ClientUsage :one
 SELECT
     count(*)                              AS requests,
@@ -80,7 +100,7 @@ func (q *Queries) CreateAPIKey(ctx context.Context, arg CreateAPIKeyParams) (Cre
 const createClient = `-- name: CreateClient :one
 
 INSERT INTO clients (name) VALUES ($1)
-RETURNING id, name, created_at
+RETURNING id, name, created_at, monthly_budget_micro_usd
 `
 
 // Queries for sqlc (sqlc.yaml at the repo root). Run `go generate
@@ -88,40 +108,56 @@ RETURNING id, name, created_at
 func (q *Queries) CreateClient(ctx context.Context, name string) (Client, error) {
 	row := q.db.QueryRow(ctx, createClient, name)
 	var i Client
-	err := row.Scan(&i.ID, &i.Name, &i.CreatedAt)
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.CreatedAt,
+		&i.MonthlyBudgetMicroUSD,
+	)
 	return i, err
 }
 
 const getActiveAPIKeyByHash = `-- name: GetActiveAPIKeyByHash :one
-SELECT k.id, k.client_id, c.name AS client_name
+SELECT k.id, k.client_id, c.name AS client_name, c.monthly_budget_micro_usd
 FROM api_keys k
 JOIN clients c ON c.id = k.client_id
 WHERE k.hash = $1 AND k.revoked_at IS NULL
 `
 
 type GetActiveAPIKeyByHashRow struct {
-	ID         int64
-	ClientID   int64
-	ClientName string
+	ID                    int64
+	ClientID              int64
+	ClientName            string
+	MonthlyBudgetMicroUSD pgtype.Int8
 }
 
 // The lookup on every authenticated request: one indexed probe (hash is
-// UNIQUE) and the client name for logs.
+// UNIQUE), the client name for logs and the budget for the spend check.
 func (q *Queries) GetActiveAPIKeyByHash(ctx context.Context, hash []byte) (GetActiveAPIKeyByHashRow, error) {
 	row := q.db.QueryRow(ctx, getActiveAPIKeyByHash, hash)
 	var i GetActiveAPIKeyByHashRow
-	err := row.Scan(&i.ID, &i.ClientID, &i.ClientName)
+	err := row.Scan(
+		&i.ID,
+		&i.ClientID,
+		&i.ClientName,
+		&i.MonthlyBudgetMicroUSD,
+	)
 	return i, err
 }
 
 const getClientByName = `-- name: GetClientByName :one
-SELECT id, name, created_at FROM clients WHERE name = $1
+SELECT id, name, created_at, monthly_budget_micro_usd FROM clients WHERE name = $1
 `
 
 func (q *Queries) GetClientByName(ctx context.Context, name string) (Client, error) {
 	row := q.db.QueryRow(ctx, getClientByName, name)
 	var i Client
-	err := row.Scan(&i.ID, &i.Name, &i.CreatedAt)
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.CreatedAt,
+		&i.MonthlyBudgetMicroUSD,
+	)
 	return i, err
 }
 
@@ -216,6 +252,25 @@ WHERE id = $1 AND revoked_at IS NULL
 
 func (q *Queries) RevokeAPIKey(ctx context.Context, id int64) (int64, error) {
 	result, err := q.db.Exec(ctx, revokeAPIKey, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setMonthlyBudget = `-- name: SetMonthlyBudget :execrows
+UPDATE clients SET monthly_budget_micro_usd = $1
+WHERE name = $2
+`
+
+type SetMonthlyBudgetParams struct {
+	Budget pgtype.Int8
+	Name   string
+}
+
+// NULL removes the cap.
+func (q *Queries) SetMonthlyBudget(ctx context.Context, arg SetMonthlyBudgetParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setMonthlyBudget, arg.Budget, arg.Name)
 	if err != nil {
 		return 0, err
 	}

@@ -113,6 +113,10 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		e.write(w)
 		return
 	}
+	if err := s.checkBudget(r.Context()); err != nil {
+		err.write(w)
+		return
+	}
 
 	if body.Stream {
 		s.streamMessages(w, r, req, o)

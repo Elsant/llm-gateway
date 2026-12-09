@@ -16,6 +16,7 @@ sql:
           api_key: APIKey
           api_key_id: APIKeyID
           cost_micro_usd: CostMicroUSD
+          monthly_budget_micro_usd: MonthlyBudgetMicroUSD
         overrides:
           # NOT NULL timestamps as time.Time; nullable ones stay
           # pgtype.Timestamptz, whose Valid field is the NULL flag.

@@ -152,7 +152,11 @@ down. Server flags: `-addr` (default `127.0.0.1:8080`), `-database-url`
 `-shutdown-timeout`. SIGINT/SIGTERM shut down gracefully.
 
 `gatewayctl` commands: `migrate`, `create-client NAME`, `create-key CLIENT`,
-`revoke-key KEY_ID`, `usage [-since 24h] CLIENT`.
+`revoke-key KEY_ID`, `set-budget CLIENT USD|none`, `usage [-since 24h] CLIENT`.
+
+A client with a monthly budget (`gatewayctl set-budget acme 25`) gets
+`402 budget_exceeded` once its spend this calendar month (UTC) reaches it. The
+cap is soft: requests already running when it is reached still finish.
 
 ## Development
 

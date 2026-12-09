@@ -15,6 +15,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"io/fs"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -79,7 +80,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 	sqlDB := stdlib.OpenDBFromPool(s.pool)
 	defer func() { _ = sqlDB.Close() }()
 
-	p, err := goose.NewProvider(goose.DialectPostgres, sqlDB, mustSub(migrations, "migrations"))
+	p, err := goose.NewProvider(goose.DialectPostgres, sqlDB, Migrations())
 	if err != nil {
 		return fmt.Errorf("store: migrations: %w", err)
 	}
@@ -88,6 +89,10 @@ func (s *Store) Migrate(ctx context.Context) error {
 	}
 	return nil
 }
+
+// Migrations returns the goose migration files (NNNNN_name.sql), for
+// tools and tests that drive goose themselves.
+func Migrations() fs.FS { return mustSub(migrations, "migrations") }
 
 // Client is a billed customer of the gateway.
 type Client struct {

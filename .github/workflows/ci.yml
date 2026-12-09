@@ -43,3 +43,5 @@ jobs:
         run: |
           go test -run='^$' -fuzz=FuzzDecodeResponse -fuzztime=15s ./internal/provider/anthropic
           go test -run='^$' -fuzz=FuzzParseAPIError -fuzztime=15s ./internal/provider/anthropic
+          go test -run='^$' -fuzz=FuzzMessages -fuzztime=15s ./internal/httpapi
+          go test -run='^$' -fuzz=FuzzParseUSD -fuzztime=10s ./internal/pricing

@@ -923,3 +923,54 @@ These GETs are not rate limited: the limiter sits in the provider chain,
 which reads never touch. Page size is capped at 100 and every query is an
 index scan of one client's rows, so the cost of abuse is bounded, but an
 HTTP-level per-client limiter belongs in week 5's hardening.
+
+## Day 28: week 4 wrap-up
+
+### ADRs (`docs/adr`)
+Six short records, each context / decision / consequences, written now
+while the reasons are fresh: stdlib router (0001), sqlc + goose instead of
+an ORM (0002), SHA-256 for API keys (0003), money as int64 micro-USD
+(0004), soft budgets (0005), keyset pagination (0006). The plan wants ADRs
+in the final README; they are also interview material: "why not GORM?",
+"why not bcrypt?" are questions with a written answer now.
+
+### Two more safety nets
+- **`FuzzMessages`:** arbitrary bodies through the whole handler chain
+  (auth, strict decode, validation, echo provider). Invariant: a 200 or a
+  4xx with an error type, never a 500 or a panic. Half a million inputs in
+  20 s locally, nothing found; 15 s of it now runs in CI, plus `FuzzParseUSD`.
+- **`TestMigrations_Reversible`:** every Down, check no table is left, every
+  Up again, version equals the last migration. Production only migrates
+  forward, but a broken Down is found here instead of during a rollback.
+  `store.Migrations()` exposes the embedded files for it.
+
+## Week 4 (days 22-28): what landed
+
+- `cmd/server`: `POST /v1/messages` (JSON and SSE) on the standard library
+  mux, JSON errors everywhere, request IDs, panic recovery, server
+  timeouts without breaking streams, graceful shutdown.
+- Postgres via pgx + sqlc + goose: clients, API keys (SHA-256), request log
+  with tokens and cost; integration tests on testcontainers in CI.
+- API keys required; per-client rate limit in front of the provider chain.
+- Cost per request from a price table that doubles as the model allowlist;
+  abandoned streams billed by estimate.
+- Monthly per-client budgets (soft cap, 402), `gatewayctl set-budget`.
+- A service layer (`internal/billing`) between handlers and store.
+- `GET /v1/usage`, `GET /v1/requests` with keyset pagination.
+- ADRs, handler fuzzing, reversible migrations.
+
+What Rails gave for free and had to be built: routing to JSON errors,
+strong parameters (strict decoding + `validate()`), `ActiveRecord` (sqlc +
+a thin store), `rails db:migrate` (goose + `gatewayctl`), `has_secure_token`
+(auth package). What wasn't missed: a framework between `net/http` and the
+code. The whole request path fits on one screen (day 24's diagram).
+
+Checkpoint of month 1 (from the plan), for me to tick off by hand:
+- [x] Project: a working API with a database, tests and CI
+- [ ] Resume: Go in the stack, transferable skills (high-load, APIs,
+  integrations) in the project descriptions
+- [ ] LinkedIn: first post, "A Rails architect learns Go: what surprised me
+  in a month" (raw material: these notes)
+- [ ] First applications to mid+/senior Go roles
+- [ ] Reading from week 4 still open: chi's source (middleware chaining,
+  `Mux` vs `http.ServeMux`), *Let's Go Further* chapters 1-14.

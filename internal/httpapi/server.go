@@ -15,6 +15,7 @@ import (
 
 	"github.com/elsant/llm-gateway/internal/billing"
 	"github.com/elsant/llm-gateway/internal/gateway"
+	"github.com/elsant/llm-gateway/internal/metrics"
 )
 
 // Server holds the dependencies of the handlers. Build one with its fields
@@ -34,6 +35,8 @@ type Server struct {
 	Ready func(context.Context) error
 	// DefaultModel is used when a request has no "model".
 	DefaultModel string
+	// Metrics, if set, records HTTP and streaming metrics.
+	Metrics *metrics.Metrics
 	// Logger is wrapped in a logctx.Handler, so lines logged with a
 	// request's context carry its request_id and client_id.
 	Logger *slog.Logger
@@ -54,19 +57,22 @@ func (s *Server) Handler() http.Handler {
 		panic("httpapi: Server.Keys and Server.Billing are required") // a wiring mistake, caught at startup
 	}
 	mux := http.NewServeMux()
-	mux.Handle("POST /v1/messages", s.authenticate(http.HandlerFunc(s.handleMessages)))
-	mux.HandleFunc("/v1/messages", methodNotAllowed(http.MethodPost))
+	// Every route is instrumented under its own pattern: a bounded route
+	// label, unlike the raw path (which a client can make anything).
+	handle := func(pattern string, h http.Handler) { mux.Handle(pattern, s.Metrics.Instrument(pattern, h)) }
+	handle("POST /v1/messages", s.authenticate(http.HandlerFunc(s.handleMessages)))
+	handle("/v1/messages", methodNotAllowed(http.MethodPost))
 	if s.History != nil {
-		mux.Handle("GET /v1/usage", s.authenticate(http.HandlerFunc(s.handleUsage)))
-		mux.HandleFunc("/v1/usage", methodNotAllowed(http.MethodGet, http.MethodHead))
-		mux.Handle("GET /v1/requests", s.authenticate(http.HandlerFunc(s.handleRequests)))
-		mux.HandleFunc("/v1/requests", methodNotAllowed(http.MethodGet, http.MethodHead))
+		handle("GET /v1/usage", s.authenticate(http.HandlerFunc(s.handleUsage)))
+		handle("/v1/usage", methodNotAllowed(http.MethodGet, http.MethodHead))
+		handle("GET /v1/requests", s.authenticate(http.HandlerFunc(s.handleRequests)))
+		handle("/v1/requests", methodNotAllowed(http.MethodGet, http.MethodHead))
 	}
-	mux.HandleFunc("GET /healthz", handleLive) // GET also matches HEAD
-	mux.HandleFunc("/healthz", methodNotAllowed(http.MethodGet, http.MethodHead))
-	mux.HandleFunc("GET /readyz", s.handleReady)
-	mux.HandleFunc("/readyz", methodNotAllowed(http.MethodGet, http.MethodHead))
-	mux.HandleFunc("/", handleNotFound)
+	handle("GET /healthz", http.HandlerFunc(handleLive)) // GET also matches HEAD
+	handle("/healthz", methodNotAllowed(http.MethodGet, http.MethodHead))
+	handle("GET /readyz", http.HandlerFunc(s.handleReady))
+	handle("/readyz", methodNotAllowed(http.MethodGet, http.MethodHead))
+	handle("/", http.HandlerFunc(handleNotFound))
 
 	// Outermost first: the request ID exists before anything logs, and the
 	// logger sees the 500 that recoverPanics writes.

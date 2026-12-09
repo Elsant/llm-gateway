@@ -34,6 +34,7 @@ import (
 	"github.com/elsant/llm-gateway/internal/gateway"
 	"github.com/elsant/llm-gateway/internal/httpapi"
 	"github.com/elsant/llm-gateway/internal/logctx"
+	"github.com/elsant/llm-gateway/internal/metrics"
 	"github.com/elsant/llm-gateway/internal/pricing"
 	"github.com/elsant/llm-gateway/internal/provider/registry"
 	"github.com/elsant/llm-gateway/internal/ratelimit"
@@ -69,6 +70,8 @@ type config struct {
 	drainDelay      time.Duration
 	logLevel        slog.Level
 	logFormat       string
+	adminAddr       string
+	adminToken      string
 	anthropicAPIKey string
 }
 
@@ -111,7 +114,7 @@ func parseLevel(s string) (slog.Level, error) {
 
 func loadConfig(args []string, getenv func(string) string, output io.Writer) (config, error) {
 	e := &env{getenv: getenv}
-	cfg := config{anthropicAPIKey: getenv(registry.EnvAnthropicAPIKey)}
+	cfg := config{anthropicAPIKey: getenv(registry.EnvAnthropicAPIKey), adminToken: getenv(envAdminToken)}
 	fs := flag.NewFlagSet("server", flag.ContinueOnError)
 	fs.SetOutput(output)
 	usage := func(text, envName string) string { return text + " (env " + envName + ")" }
@@ -140,6 +143,8 @@ func loadConfig(args []string, getenv func(string) string, output io.Writer) (co
 		usage("debug, info, warn or error", "LOG_LEVEL"))
 	fs.StringVar(&cfg.logFormat, "log-format", e.str("LOG_FORMAT", "json"),
 		usage("json or text", "LOG_FORMAT"))
+	fs.StringVar(&cfg.adminAddr, "admin-addr", e.str("GATEWAY_ADMIN_ADDR", "127.0.0.1:9090"),
+		usage(`listen address for /metrics and /debug/pprof ("" = off); off loopback it needs `+envAdminToken, "GATEWAY_ADMIN_ADDR"))
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
@@ -158,6 +163,8 @@ func loadConfig(args []string, getenv func(string) string, output io.Writer) (co
 	check(cfg.drainDelay < 0, "-drain-delay must not be negative")
 	check(cfg.rate < 0 || (cfg.rate > 0 && cfg.burst < 1), "-rate must not be negative, and -burst must be at least 1 when -rate is set")
 	check(cfg.logFormat != "json" && cfg.logFormat != "text", fmt.Sprintf("-log-format must be json or text, got %q", cfg.logFormat))
+	check(cfg.adminAddr != "" && cfg.adminToken == "" && !isLoopback(cfg.adminAddr),
+		"-admin-addr "+cfg.adminAddr+" is reachable from other hosts: set "+envAdminToken+" (pprof must not be public)")
 	if err := errors.Join(errs...); err != nil {
 		return config{}, fmt.Errorf("invalid configuration:\n%w", err)
 	}
@@ -177,9 +184,9 @@ func newLogger(w io.Writer, format string, level slog.Level) *slog.Logger {
 }
 
 // run serves until ctx is done, then shuts down gracefully. Logs go to
-// logOut. ready, if not nil, receives the listening address (tests listen
-// on ":0").
-func run(ctx context.Context, args []string, getenv func(string) string, logOut io.Writer, ready func(addr string)) error {
+// logOut. ready, if not nil, receives the listening addresses (tests listen
+// on ":0"); admin is "" when the admin listener is off.
+func run(ctx context.Context, args []string, getenv func(string) string, logOut io.Writer, ready func(api, admin string)) error {
 	cfg, err := loadConfig(args, getenv, logOut)
 	if err != nil {
 		return err
@@ -196,10 +203,12 @@ func run(ctx context.Context, args []string, getenv func(string) string, logOut 
 	}
 	defer st.Close() // after Shutdown below: in-flight requests still log
 
+	m := metrics.New()
 	api := &httpapi.Server{
 		Provider:     provider,
 		Keys:         st,
-		Billing:      &billing.Service{Prices: pricing.Default, Store: st, Logger: logger},
+		Billing:      &billing.Service{Prices: pricing.Default, Store: st, Logger: logger, Metrics: m},
+		Metrics:      m,
 		History:      st,
 		Ready:        st.Ping,
 		DefaultModel: cfg.model,
@@ -224,15 +233,41 @@ func run(ctx context.Context, args []string, getenv func(string) string, logOut 
 		return err
 	}
 	logger.Info("listening", "addr", ln.Addr().String(), "provider", cfg.providers)
-	if ready != nil {
-		ready(ln.Addr().String())
-	}
 
-	serveErr := make(chan error, 1)
+	// Both servers report into one channel; whichever fails first ends run.
+	serveErr := make(chan error, 2)
 	go func() { serveErr <- srv.Serve(ln) }()
+	servers := []*http.Server{srv}
+
+	var adminAddr string
+	if cfg.adminAddr != "" {
+		adminLn, listenErr := net.Listen("tcp", cfg.adminAddr)
+		if listenErr != nil {
+			_ = srv.Close()
+			return listenErr
+		}
+		adminAddr = adminLn.Addr().String()
+		admin := &http.Server{
+			Handler:           adminHandler(m, cfg.adminToken),
+			ReadHeaderTimeout: 5 * time.Second,
+			// A CPU profile takes ?seconds=N (30 by default); pprof refuses
+			// N beyond the write timeout, so leave room.
+			WriteTimeout: 2 * time.Minute,
+			ErrorLog:     slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+		}
+		go func() { serveErr <- admin.Serve(adminLn) }()
+		servers = append(servers, admin)
+		logger.Info("admin listening", "addr", adminAddr, "token", cfg.adminToken != "")
+	}
+	if ready != nil {
+		ready(ln.Addr().String(), adminAddr)
+	}
 
 	select {
 	case err := <-serveErr:
+		for _, s := range servers {
+			_ = s.Close()
+		}
 		return err // Serve never returns nil; this is a real failure
 	case <-ctx.Done():
 	}
@@ -254,12 +289,18 @@ func run(ctx context.Context, args []string, getenv func(string) string, logOut 
 	logger.Info("shutting down", "timeout", cfg.shutdownTimeout.String())
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.shutdownTimeout)
 	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		logger.Warn("graceful shutdown timed out, closing connections", "err", err)
-		_ = srv.Close()
+	// The admin server goes down last: metrics stay scrapeable while the
+	// API drains.
+	for _, s := range servers {
+		if err := s.Shutdown(shutdownCtx); err != nil {
+			logger.Warn("graceful shutdown timed out, closing connections", "err", err)
+			_ = s.Close()
+		}
 	}
-	if err := <-serveErr; !errors.Is(err, http.ErrServerClosed) {
-		return err
+	for range servers {
+		if err := <-serveErr; !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
 	}
 	logger.Info("stopped")
 	return nil

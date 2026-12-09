@@ -1033,3 +1033,71 @@ Checkpoint of month 1 (from the plan), for me to tick off by hand:
   balancer time to notice before `Shutdown` closes the listener. Without it,
   requests already routed to this replica hit a closed port. In-flight
   requests are served throughout; then `Shutdown` waits for them, as before.
+
+## Day 30: Prometheus metrics, pprof on an admin port
+
+### `internal/metrics`
+- **RED:** `gateway_http_requests_total{route,method,code}` (rate and
+  errors) and `gateway_http_request_duration_seconds{route,method}`.
+  Buckets go up to 120 s: the default ones stop at 10 s, and most LLM
+  requests would land in `+Inf`, making percentiles useless.
+- **LLM-specific:** `gateway_stream_first_token_seconds{model}`. For a
+  stream, total duration says how long the model talked; time to first
+  token is what the user waiting for text feels. Plus
+  `gateway_streams_active`, which is what to watch during a shutdown.
+- **Business:** `gateway_tokens_total{model,direction}` and
+  `gateway_cost_micro_usd_total{model}`, from `billing.Record`, the one
+  place that knows the final usage and cost. Grafana can now show spend
+  per model per hour without touching Postgres.
+- Own `prometheus.Registry` instead of the global default: tests create
+  as many as they want, and nothing a dependency registers globally leaks
+  into `/metrics`. Go runtime and process collectors added explicitly.
+- A nil `*Metrics` is a valid no-op (methods on nil pointer receivers),
+  so handlers and billing call it without `if m != nil` everywhere.
+
+### Cardinality, the classic Prometheus outage
+Every distinct label set is a time series held in memory.
+- `route` is the **mux pattern**, never `r.URL.Path`: each route is
+  wrapped at registration (`handle(pattern, h)` in `Handler()`), so the
+  label is the string it was registered under. All unknown paths count
+  under `"/"`; a test sends two different garbage paths and checks for one
+  series. (Go 1.23's `r.Pattern` would also work, but only inside the mux:
+  our outer middleware sees a copy of the request made by `WithContext`.)
+- `model` only from the price table. The first version labeled billing
+  metrics with the request's model, and requests refused by the allowlist
+  carry whatever the client typed: `"model": random()` in a loop would have
+  created series at will. `billing.metricsModel` falls back to the
+  requested model for unpriced snapshot IDs, and skips anything not priced.
+- `method` is client-controlled too: net/http accepts any token as a
+  method, so `FOO /` would add a series. Anything outside the standard
+  nine becomes `OTHER`.
+- No `client_id` label: unbounded. Per-client numbers live in Postgres.
+
+### Instrumenting without breaking things
+- The wrapper's writer implements `Unwrap()`, or `ResponseController.Flush`
+  would stop working and break SSE (test: `TestInstrument_KeepsFlush`).
+- Panics: no `recover()` in the metrics wrapper. A `panicked := true`
+  flag, cleared after `ServeHTTP` returns, tells the deferred function a
+  panic is passing through; it counts a 500 and lets the panic continue to
+  the recovery middleware with its original stack.
+
+### Admin listener: `/metrics` and `/debug/pprof`
+- Separate `http.Server` on `-admin-addr` (default `127.0.0.1:9090`): the
+  public port never serves profiles, and the admin port can be kept
+  internal by a firewall or NetworkPolicy.
+- pprof is not harmless: a CPU profile or a trace burns CPU on request,
+  heap profiles may contain prompt text. Binding the admin port off
+  loopback without `GATEWAY_ADMIN_TOKEN` is a **startup error**. The token
+  is compared with `subtle.ConstantTimeCompare`: unlike API keys (looked up
+  by hash), here the secret itself is compared.
+- pprof handlers registered by hand on the admin mux; the package's
+  `init` also registers them on `http.DefaultServeMux`, which this program
+  never serves. `WriteTimeout` is 2 minutes, because `pprof.Profile`
+  refuses `?seconds=` longer than the write timeout.
+- Shutdown order: the API server first, the admin server last, so metrics
+  stay scrapeable while requests drain.
+
+### Not done yet (rest of week 5)
+OpenTelemetry tracing, Docker image and docker-compose with Prometheus and
+Grafana, Redis cache, retries with backoff, circuit breaker and provider
+fallback.

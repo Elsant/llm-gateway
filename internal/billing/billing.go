@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/elsant/llm-gateway/internal/gateway"
+	"github.com/elsant/llm-gateway/internal/metrics"
 	"github.com/elsant/llm-gateway/internal/pricing"
 	"github.com/elsant/llm-gateway/internal/store"
 )
@@ -49,6 +50,8 @@ type Service struct {
 	Logger *slog.Logger
 	// Now is the clock; nil = time.Now.
 	Now func() time.Time
+	// Metrics, if set, counts billed tokens and cost per model.
+	Metrics *metrics.Metrics
 }
 
 // UnknownModelError means the model has no price, so the gateway won't serve it.
@@ -154,11 +157,15 @@ const recordTimeout = 5 * time.Second
 // answer, and losing a log row is better than failing a request that was
 // served (and billed upstream).
 func (s *Service) Record(ctx context.Context, r Request) {
-	if s.Store == nil {
-		return
-	}
 	if r.Model == "" {
 		r.Model = r.Requested
+	}
+	cost := s.Cost(ctx, r)
+	if label, ok := s.metricsModel(r); ok {
+		s.Metrics.Billed(label, r.Usage, cost)
+	}
+	if s.Store == nil {
+		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
 	defer cancel()
@@ -172,7 +179,7 @@ func (s *Service) Record(ctx context.Context, r Request) {
 		ErrorType:    r.ErrorType,
 		InputTokens:  r.Usage.InputTokens,
 		OutputTokens: r.Usage.OutputTokens,
-		CostMicroUSD: s.Cost(ctx, r),
+		CostMicroUSD: cost,
 		Duration:     r.Duration,
 	})
 	if err != nil {
@@ -198,6 +205,22 @@ func (s *Service) Cost(ctx context.Context, r Request) int64 {
 			"answered", r.Model, "requested", r.Requested)
 	}
 	return c
+}
+
+// metricsModel picks the model label for the billing metrics. Only models
+// in the price table qualify: a request refused by the allowlist carries
+// whatever model name the client sent, and a label taken from that would
+// let any client create time series at will.
+func (s *Service) metricsModel(r Request) (string, bool) {
+	if s.Prices == nil {
+		return r.Model, true
+	}
+	for _, m := range []string{r.Model, r.Requested} {
+		if s.Prices.Known(m) {
+			return m, true
+		}
+	}
+	return "", false
 }
 
 // EstimateTokens guesses a token count from text, about 4 bytes per token

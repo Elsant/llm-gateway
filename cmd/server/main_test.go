@@ -146,16 +146,17 @@ func TestRun_ServesAndShutsDown(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	addrc := make(chan string, 1)
+	addrc := make(chan [2]string, 1)
 	errc := make(chan error, 1)
 	go func() {
-		errc <- run(ctx, []string{"-addr", "127.0.0.1:0", "-provider", "echo", "-database-url", dbURL}, envOf(nil),
-			io.Discard, func(addr string) { addrc <- addr })
+		errc <- run(ctx, []string{"-addr", "127.0.0.1:0", "-admin-addr", "127.0.0.1:0", "-provider", "echo", "-database-url", dbURL},
+			envOf(nil), io.Discard, func(api, admin string) { addrc <- [2]string{api, admin} })
 	}()
 
-	var addr string
+	var addr, adminAddr string
 	select {
-	case addr = <-addrc:
+	case addrs := <-addrc:
+		addr, adminAddr = addrs[0], addrs[1]
 	case runErr := <-errc:
 		t.Fatalf("run exited early: %v", runErr)
 	}
@@ -205,6 +206,29 @@ func TestRun_ServesAndShutsDown(t *testing.T) {
 	}
 	if !strings.Contains(usageBody, `"requests":1`) {
 		t.Errorf("GET /v1/usage = %s, want one request", usageBody)
+	}
+
+	// The admin listener: metrics saw the traffic, pprof answers.
+	for path, want := range map[string]string{
+		"/metrics":                       `gateway_http_requests_total{code="200",method="POST",route="POST /v1/messages"} 1`,
+		"/debug/pprof/goroutine?debug=1": "goroutine profile",
+	} {
+		resp, getErr := http.Get("http://" + adminAddr + path)
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if !strings.Contains(string(b), want) {
+			t.Errorf("admin %s lacks %q", path, want)
+		}
+	}
+	// ...and the public port does not serve them.
+	if resp, getErr := http.Get("http://" + addr + "/metrics"); getErr == nil {
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("public /metrics: %d, want 404", resp.StatusCode)
+		}
 	}
 
 	cancel() // what SIGTERM does in main

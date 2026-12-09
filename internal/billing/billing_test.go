@@ -10,7 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/elsant/llm-gateway/internal/gateway"
+	"github.com/elsant/llm-gateway/internal/metrics"
 	"github.com/elsant/llm-gateway/internal/pricing"
 	"github.com/elsant/llm-gateway/internal/store"
 )
@@ -199,3 +202,25 @@ func TestEstimateTokens(t *testing.T) {
 }
 
 var _ Store = (*store.Store)(nil)
+
+func TestRecord_MetricsOnlyForPricedModels(t *testing.T) {
+	m := metrics.New()
+	s := &Service{Prices: pricing.Default, Metrics: m}
+	s.Record(context.Background(), Request{Requested: "claude-opus-5-5", Status: 200, Usage: gateway.Usage{InputTokens: 1000}})
+	// Refused by the allowlist: the model name is whatever the client sent.
+	s.Record(context.Background(), Request{Requested: "made-up-model-123", Status: 400})
+	// Answered with an unpriced snapshot: labeled with the requested model.
+	s.Record(context.Background(), Request{Requested: "claude-opus-5-5", Model: "claude-opus-5-5-20261201", Status: 200, Usage: gateway.Usage{InputTokens: 1000}})
+
+	out, err := testutil.GatherAndCount(m.Registry(), "gateway_cost_micro_usd_total")
+	if err != nil || out != 1 {
+		t.Errorf("cost series = %d (%v), want 1: only claude-opus-5-5", out, err)
+	}
+	if err := testutil.GatherAndCompare(m.Registry(), strings.NewReader(`
+# HELP gateway_cost_micro_usd_total Cost billed to clients in micro-USD, by model.
+# TYPE gateway_cost_micro_usd_total counter
+gateway_cost_micro_usd_total{model="claude-opus-5-5"} 8000
+`), "gateway_cost_micro_usd_total"); err != nil {
+		t.Error(err)
+	}
+}

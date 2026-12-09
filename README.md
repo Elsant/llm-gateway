@@ -96,6 +96,8 @@ cmd/server/                      HTTP server entrypoint: flags, http.Server time
 cmd/gatewayctl/                  admin CLI: migrations, clients, API keys, usage
 internal/auth/                   API key generation, hashing, extraction from requests
 internal/httpapi/                HTTP API: POST /v1/messages (JSON and SSE), auth, request log, middleware
+internal/logctx/                 log attributes carried in context.Context (request_id, client_id) + slog handler
+internal/metrics/                Prometheus metrics: HTTP RED, time to first token, tokens and cost
 internal/billing/                service layer: model allowlist, monthly budgets, cost, request log (no HTTP)
 internal/pricing/                per-model prices (micro-USD), cost of a request; doubles as the model allowlist
 internal/config/                 flags + environment -> Config
@@ -186,10 +188,35 @@ Invalid values stop the server at startup, all reported at once.
 | `-drain-delay` | `GATEWAY_DRAIN_DELAY` | `0` | fail `/readyz` this long before closing the listener (e.g. `5s` behind a load balancer) |
 | `-log-level` | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `-log-format` | `LOG_FORMAT` | `json` | `json` or `text` |
+| `-admin-addr` | `GATEWAY_ADMIN_ADDR` | `127.0.0.1:9090` | `/metrics` and `/debug/pprof` (`""` = off) |
+| | `GATEWAY_ADMIN_TOKEN` | | bearer token for the admin port; required when it isn't loopback |
 | | `ANTHROPIC_API_KEY` | | environment only, never a flag |
 
 Logs are structured (`log/slog`); every line written while serving a request
 carries its `request_id`, and `client_id` once the key is checked.
+
+### Metrics and profiling
+
+The admin port (`-admin-addr`, loopback by default) serves Prometheus metrics
+at `/metrics` and `net/http/pprof` at `/debug/pprof/`; the public port serves
+neither.
+
+| Metric | Labels | |
+|--------|--------|-|
+| `gateway_http_requests_total` | `route`, `method`, `code` | rate and errors |
+| `gateway_http_request_duration_seconds` | `route`, `method` | latency histogram, streams included |
+| `gateway_http_in_flight_requests` | | |
+| `gateway_streams_active` | | open SSE streams |
+| `gateway_stream_first_token_seconds` | `model` | time to first token |
+| `gateway_tokens_total` | `model`, `direction` | billed tokens |
+| `gateway_cost_micro_usd_total` | `model` | billed cost |
+
+plus the Go runtime and process collectors (`go_goroutines`, GC, memory).
+`route` is the mux pattern (`POST /v1/messages`), never the raw path.
+
+```bash
+go tool pprof http://127.0.0.1:9090/debug/pprof/heap
+```
 
 `gatewayctl` commands: `migrate`, `create-client NAME`, `create-key CLIENT`,
 `revoke-key KEY_ID`, `set-budget CLIENT USD|none`, `usage [-since 24h] CLIENT`.

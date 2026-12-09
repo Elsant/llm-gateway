@@ -13,11 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"go.uber.org/goleak"
 
 	"github.com/elsant/llm-gateway/internal/auth"
 	"github.com/elsant/llm-gateway/internal/billing"
 	"github.com/elsant/llm-gateway/internal/gateway"
+	"github.com/elsant/llm-gateway/internal/metrics"
 	"github.com/elsant/llm-gateway/internal/provider/echo"
 	"github.com/elsant/llm-gateway/internal/store"
 )
@@ -378,5 +380,27 @@ func TestLogsCarryRequestAndClient(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("no provider failure logged:\n%s", logs)
+	}
+}
+
+func TestMetrics_RouteLabels(t *testing.T) {
+	s, _ := newTestServer(echo.Provider{})
+	s.Metrics = metrics.New()
+	h := s.Handler()
+	do(t, h, http.MethodPost, "/v1/messages", validBody)
+	do(t, h, http.MethodGet, "/no/such/path/123", "")
+	do(t, h, http.MethodGet, "/no/such/path/456", "")
+	do(t, h, http.MethodPost, "/v1/messages", streamBody)
+
+	if err := testutil.GatherAndCompare(s.Metrics.Registry(), strings.NewReader(`
+# HELP gateway_http_requests_total HTTP requests by route, method and status code.
+# TYPE gateway_http_requests_total counter
+gateway_http_requests_total{code="200",method="POST",route="POST /v1/messages"} 2
+gateway_http_requests_total{code="404",method="GET",route="/"} 2
+`), "gateway_http_requests_total"); err != nil {
+		t.Error(err) // unknown paths share route "/": no series per path
+	}
+	if n, _ := testutil.GatherAndCount(s.Metrics.Registry(), "gateway_stream_first_token_seconds"); n != 1 {
+		t.Errorf("first-token series = %d, want 1 from the stream", n)
 	}
 }

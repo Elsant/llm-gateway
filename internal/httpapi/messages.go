@@ -157,6 +157,9 @@ func (s *Server) streamMessages(w http.ResponseWriter, r *http.Request, req gate
 		return
 	}
 
+	streamDone := s.Metrics.StreamStarted()
+	defer streamDone()
+
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
@@ -203,6 +206,9 @@ func (s *Server) streamMessages(w http.ResponseWriter, r *http.Request, req gate
 		case chunk.End != nil:
 			end = chunk.End
 		default:
+			if sent == 0 {
+				s.Metrics.FirstToken(req.Model, o.start)
+			}
 			if !send("delta", map[string]string{"text": chunk.Text}) {
 				clientGone()
 				return

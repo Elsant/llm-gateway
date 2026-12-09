@@ -202,17 +202,33 @@ func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) er
 const listRequests = `-- name: ListRequests :many
 SELECT id, client_id, api_key_id, request_id, model, stream, status, error_type, input_tokens, output_tokens, cost_micro_usd, duration_ms, created_at FROM requests
 WHERE client_id = $1
+  AND ($2::timestamptz IS NULL
+       OR (created_at <= $2
+           AND (created_at < $2 OR id < $3::bigint)))
 ORDER BY created_at DESC, id DESC
-LIMIT $2
+LIMIT $4
 `
 
 type ListRequestsParams struct {
-	ClientID int64
-	Limit    int32
+	ClientID        int64
+	BeforeCreatedAt pgtype.Timestamptz
+	BeforeID        pgtype.Int8
+	MaxRows         int32
 }
 
+// Keyset pagination, newest first: the page after (before_created_at,
+// before_id), or the first page when they are NULL. "created_at <= x" is
+// what the (client_id, created_at DESC) index can range-scan; the OR breaks
+// ties between rows with the same timestamp by id. Unlike OFFSET, the cost
+// doesn't grow with the page number, and rows inserted meanwhile don't
+// shift the pages.
 func (q *Queries) ListRequests(ctx context.Context, arg ListRequestsParams) ([]Request, error) {
-	rows, err := q.db.Query(ctx, listRequests, arg.ClientID, arg.Limit)
+	rows, err := q.db.Query(ctx, listRequests,
+		arg.ClientID,
+		arg.BeforeCreatedAt,
+		arg.BeforeID,
+		arg.MaxRows,
+	)
 	if err != nil {
 		return nil, err
 	}

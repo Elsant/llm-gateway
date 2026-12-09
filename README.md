@@ -146,6 +146,22 @@ provider fails mid-stream. Errors always look like
 `{"error": {"type": "...", "message": "...", "fields": {...}}}`.
 Every authenticated request is logged in Postgres with tokens and cost.
 
+A client can read its own log with the same key:
+
+```bash
+curl -s localhost:8080/v1/usage -H "Authorization: Bearer $KEY"
+# {"since":"2026-12-01T00:00:00Z","requests":3,"input_tokens":30,"output_tokens":60,
+#  "cost_micro_usd":1500,"budget":{"monthly_micro_usd":25000000,"spent_micro_usd":1500,...}}
+curl -s 'localhost:8080/v1/requests?limit=20' -H "Authorization: Bearer $KEY"
+# {"data":[{"id":9,"request_id":"...","model":"...","status":200,...}],"next_cursor":"..."}
+```
+
+`/v1/usage` takes `since` (RFC 3339, default: start of this month, UTC);
+`budget` is present only when the client has one. `/v1/requests` returns the
+newest requests first, `limit` 1 to 100 (default 20); pass `next_cursor` back
+as `cursor` for the next page, it is absent on the last one. Money is integer
+micro-USD (millionths of a dollar).
+
 `GET /healthz` (no key) returns `{"status":"ok"}`, or 503 when the database is
 down. Server flags: `-addr` (default `127.0.0.1:8080`), `-database-url`
 (default `$DATABASE_URL`), `-provider`, `-model`, `-hedge-delay`, `-rate` and

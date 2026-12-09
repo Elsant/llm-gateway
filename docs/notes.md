@@ -872,3 +872,54 @@ needs the chunks, the bytes sent and the client hang-up, all HTTP-level
 facts, so such a wrapper would leak HTTP back in or need callbacks. Two
 plain calls around the provider are simpler. "Without fanaticism," as the
 plan says.
+
+## Day 27: clients read their own log (`GET /v1/usage`, `GET /v1/requests`)
+
+### Keyset pagination instead of `?page=N`
+- `OFFSET 10000 LIMIT 20` reads and throws away 10 000 rows, and a row
+  logged while someone pages shifts everything by one: duplicates or gaps.
+  Keyset ("rows older than the last one I saw") costs the same on every
+  page and is stable under inserts. The price: no "jump to page 57", which
+  a request log doesn't need.
+- The key must be unique, so it is `(created_at, id)`: timestamps can tie
+  (`now()` is the transaction start). SQL:
+  `created_at <= $t AND (created_at < $t OR id < $id)`. The first half is
+  what the `(client_id, created_at DESC)` index range-scans; the row
+  comparison `(created_at, id) < ($t, $id)` reads nicer but would need an
+  index on exactly `(client_id, created_at, id)` to be used as a bound.
+- **sqlc and NULL parameters:** `sqlc.narg(before_created_at)::timestamptz
+  IS NULL OR ...` gives a `pgtype.Timestamptz` parameter; NULL = first page.
+  One query instead of two near-identical ones.
+- The store test inserts seven rows directly (raw pgx, to control
+  `created_at`) with three sharing one timestamp, pages through by two and
+  checks every row comes exactly once, in order.
+
+### The cursor
+- **Opaque** to clients: base64url of `"<unix µs>.<id>"`. Opaque so the
+  format can change (add a sort key, sign it) without breaking anyone.
+  Microseconds are Postgres's timestamp precision, so the round trip is
+  exact; nanoseconds would never compare equal after a trip through the DB.
+- **Not signed:** a forged cursor only selects other rows of the caller's
+  own log, since the query always has `client_id = caller`.
+- **limit+1:** fetch one row more than asked; if it comes back there is a
+  next page. No `COUNT(*)`, no empty last page.
+- `data` is `[]`, never `null`, when empty: `make(..., 0, n)`, and a test.
+
+### Usage and budget
+`/v1/usage?since=` (RFC 3339, default start of month UTC) sums the log;
+the `budget` block (limit, spent, remaining, reset) appears only for
+clients with one. `billing.Service.Budget` was split out of `Admit` so
+both use the same arithmetic; `Remaining()` never goes negative, because
+the soft cap can be overshot.
+
+### Wiring
+`Server.History` (two methods, `*store.Store` implements them) is optional:
+without it the routes aren't registered, and they 404 like any unknown
+path. Both routes sit behind `authenticate`, and the client ID always
+comes from the key, never from the query: there is no `?client=` to try.
+
+### Known gap
+These GETs are not rate limited: the limiter sits in the provider chain,
+which reads never touch. Page size is capped at 100 and every query is an
+index scan of one client's rows, so the cost of abuse is bounded, but an
+HTTP-level per-client limiter belongs in week 5's hardening.

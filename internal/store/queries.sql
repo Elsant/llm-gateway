@@ -36,10 +36,19 @@ INSERT INTO requests (
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11);
 
 -- name: ListRequests :many
+-- Keyset pagination, newest first: the page after (before_created_at,
+-- before_id), or the first page when they are NULL. "created_at <= x" is
+-- what the (client_id, created_at DESC) index can range-scan; the OR breaks
+-- ties between rows with the same timestamp by id. Unlike OFFSET, the cost
+-- doesn't grow with the page number, and rows inserted meanwhile don't
+-- shift the pages.
 SELECT * FROM requests
-WHERE client_id = $1
+WHERE client_id = sqlc.arg(client_id)
+  AND (sqlc.narg(before_created_at)::timestamptz IS NULL
+       OR (created_at <= sqlc.narg(before_created_at)
+           AND (created_at < sqlc.narg(before_created_at) OR id < sqlc.narg(before_id)::bigint)))
 ORDER BY created_at DESC, id DESC
-LIMIT $2;
+LIMIT sqlc.arg(max_rows);
 
 -- name: ClientUsage :one
 -- COALESCE because SUM over zero rows is NULL, not 0.

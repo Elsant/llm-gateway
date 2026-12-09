@@ -222,6 +222,7 @@ func (s *Store) RevokeAPIKey(ctx context.Context, id int64) error {
 
 // RequestLog is one row of the request log.
 type RequestLog struct {
+	ID           int64 // set by the database; ignored on insert
 	ClientID     int64
 	APIKeyID     int64 // 0 = unknown (NULL)
 	RequestID    string
@@ -256,15 +257,32 @@ func (s *Store) LogRequest(ctx context.Context, r RequestLog) error {
 	return wrap("log request", err)
 }
 
-// Requests returns the latest limit requests of clientID, newest first.
-func (s *Store) Requests(ctx context.Context, clientID int64, limit int) ([]RequestLog, error) {
-	rows, err := s.q.ListRequests(ctx, db.ListRequestsParams{ClientID: clientID, Limit: int32(limit)})
+// Cursor marks a position in a client's request log, newest first: the
+// row a page ended with. The zero Cursor is the start (the newest row).
+type Cursor struct {
+	CreatedAt time.Time
+	ID        int64
+}
+
+// IsZero reports whether c is the start of the log.
+func (c Cursor) IsZero() bool { return c.ID == 0 && c.CreatedAt.IsZero() }
+
+// Requests returns up to limit requests of clientID older than after,
+// newest first. Pass the last row's Cursor() to get the next page.
+func (s *Store) Requests(ctx context.Context, clientID int64, after Cursor, limit int) ([]RequestLog, error) {
+	p := db.ListRequestsParams{ClientID: clientID, MaxRows: int32(min(limit, maxPage))}
+	if !after.IsZero() {
+		p.BeforeCreatedAt = pgtype.Timestamptz{Time: after.CreatedAt, Valid: true}
+		p.BeforeID = pgtype.Int8{Int64: after.ID, Valid: true}
+	}
+	rows, err := s.q.ListRequests(ctx, p)
 	if err != nil {
 		return nil, wrap("list requests", err)
 	}
 	out := make([]RequestLog, len(rows))
 	for i, r := range rows {
 		out[i] = RequestLog{
+			ID:           r.ID,
 			ClientID:     r.ClientID,
 			APIKeyID:     r.APIKeyID.Int64, // 0 when NULL: Valid is false and Int64 is zero
 			RequestID:    r.RequestID,
@@ -281,6 +299,13 @@ func (s *Store) Requests(ctx context.Context, clientID int64, limit int) ([]Requ
 	}
 	return out, nil
 }
+
+// maxPage caps Requests' limit, whatever the caller asks for (and keeps
+// the int32 conversion safe).
+const maxPage = 1000
+
+// Cursor is the position of r, for the page after it.
+func (r RequestLog) Cursor() Cursor { return Cursor{CreatedAt: r.CreatedAt, ID: r.ID} }
 
 // Usage is a client's totals over a period.
 type Usage struct {

@@ -89,21 +89,41 @@ func (s *Service) Admit(ctx context.Context, caller store.KeyOwner, model string
 	if s.Prices != nil && !s.Prices.Known(model) {
 		return &UnknownModelError{Model: model, Supported: slices.Sorted(maps.Keys(s.Prices))}
 	}
+	b, ok, err := s.Budget(ctx, caller)
+	if err != nil || !ok {
+		return err
+	}
+	if b.Spent >= b.Limit {
+		return &BudgetExceededError{Budget: b.Limit, Spent: b.Spent, Resets: b.Resets}
+	}
+	return nil
+}
+
+// Budget is a client's monthly budget and how much of it is used.
+type Budget struct {
+	Limit, Spent int64     // micro-USD
+	Resets       time.Time // start of next month, UTC
+}
+
+// Remaining is what is left, never negative (the cap is soft: spend can
+// overshoot it).
+func (b Budget) Remaining() int64 { return max(b.Limit-b.Spent, 0) }
+
+// Budget reads caller's budget and its spend this month. ok is false for a
+// client without a budget, and then nothing is queried.
+func (s *Service) Budget(ctx context.Context, caller store.KeyOwner) (b Budget, ok bool, err error) {
 	if !caller.MonthlyBudget.Valid {
-		return nil // no cap, no query
+		return Budget{}, false, nil
 	}
 	if s.Store == nil {
-		return errNoStore
+		return Budget{}, false, errNoStore
 	}
 	start := MonthStart(s.now())
 	spent, err := s.Store.ClientSpend(ctx, caller.ClientID, start)
 	if err != nil {
-		return fmt.Errorf("billing: budget check: %w", err)
+		return Budget{}, false, fmt.Errorf("billing: budget check: %w", err)
 	}
-	if spent >= caller.MonthlyBudget.V {
-		return &BudgetExceededError{Budget: caller.MonthlyBudget.V, Spent: spent, Resets: start.AddDate(0, 1, 0)}
-	}
-	return nil
+	return Budget{Limit: caller.MonthlyBudget.V, Spent: spent, Resets: start.AddDate(0, 1, 0)}, true, nil
 }
 
 // Request is a finished request, as the request log records it.

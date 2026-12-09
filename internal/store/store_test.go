@@ -5,8 +5,12 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/elsant/llm-gateway/internal/store"
 	"github.com/elsant/llm-gateway/internal/store/storetest"
@@ -134,7 +138,7 @@ func TestRequestLog(t *testing.T) {
 		}
 	}
 
-	got, err := s.Requests(ctx, c.ID, 10)
+	got, err := s.Requests(ctx, c.ID, store.Cursor{}, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +151,10 @@ func TestRequestLog(t *testing.T) {
 		if g.CreatedAt.Before(start) {
 			t.Errorf("row %d CreatedAt = %v", i, g.CreatedAt)
 		}
-		g.CreatedAt = time.Time{}
+		if g.ID == 0 {
+			t.Errorf("row %d has no ID", i)
+		}
+		g.CreatedAt, g.ID = time.Time{}, 0
 		if g != want {
 			t.Errorf("row %d = %+v\nwant    %+v", i, g, want)
 		}
@@ -220,5 +227,61 @@ func TestBudgetAndSpend(t *testing.T) {
 	}
 	if got, _ := s.ClientByName(ctx, "acme"); got.MonthlyBudget.Valid {
 		t.Errorf("budget not removed: %+v", got.MonthlyBudget)
+	}
+}
+
+func TestRequests_KeysetPages(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	url := storetest.NewURL(t)
+	s, err := store.Open(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	c, err := s.CreateClient(ctx, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seven rows; r2..r4 share one timestamp, so only the id breaks the tie.
+	// Inserted directly to control created_at.
+	conn, err := pgx.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	offsets := []time.Duration{0, time.Second, 2 * time.Second, 2 * time.Second, 2 * time.Second, 3 * time.Second, 4 * time.Second}
+	for i, off := range offsets {
+		if _, err := conn.Exec(ctx, `INSERT INTO requests (client_id, request_id, model, stream, status, duration_ms, created_at)
+			VALUES ($1, $2, 'm', false, 200, 1, $3)`, c.ID, fmt.Sprintf("r%d", i), base.Add(off)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var (
+		seen   []string
+		cursor store.Cursor
+	)
+	for page := 0; ; page++ {
+		rows, err := s.Requests(ctx, c.ID, cursor, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) == 0 {
+			break
+		}
+		if page > len(offsets) {
+			t.Fatal("pagination does not end")
+		}
+		for _, r := range rows {
+			seen = append(seen, r.RequestID)
+		}
+		cursor = rows[len(rows)-1].Cursor()
+	}
+	// Newest first, ties in reverse insertion (id) order, each row once.
+	if want := "r6 r5 r4 r3 r2 r1 r0"; strings.Join(seen, " ") != want {
+		t.Errorf("pages = %v, want %s", seen, want)
 	}
 }

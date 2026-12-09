@@ -26,6 +26,9 @@ type Server struct {
 	// Billing admits requests (model allowlist, budget) and records them
 	// with their cost. Required, like Keys.
 	Billing *billing.Service
+	// History serves GET /v1/usage and GET /v1/requests, a client's view of
+	// its own request log. nil = those routes don't exist.
+	History History
 	// Health, if set, is checked by GET /healthz (the database ping).
 	Health func(context.Context) error
 	// DefaultModel is used when a request has no "model".
@@ -48,6 +51,12 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("POST /v1/messages", s.authenticate(http.HandlerFunc(s.handleMessages)))
 	mux.HandleFunc("/v1/messages", methodNotAllowed(http.MethodPost))
+	if s.History != nil {
+		mux.Handle("GET /v1/usage", s.authenticate(http.HandlerFunc(s.handleUsage)))
+		mux.HandleFunc("/v1/usage", methodNotAllowed(http.MethodGet, http.MethodHead))
+		mux.Handle("GET /v1/requests", s.authenticate(http.HandlerFunc(s.handleRequests)))
+		mux.HandleFunc("/v1/requests", methodNotAllowed(http.MethodGet, http.MethodHead))
+	}
 	mux.HandleFunc("GET /healthz", s.handleHealth) // GET also matches HEAD
 	mux.HandleFunc("/healthz", methodNotAllowed(http.MethodGet, http.MethodHead))
 	mux.HandleFunc("/", handleNotFound)

@@ -120,6 +120,26 @@ func TestRun_ServesAndShutsDown(t *testing.T) {
 		t.Errorf("unknown key: %d, want 401", status)
 	}
 
+	// The client's own view of the log. The row is inserted after the
+	// response is flushed, so it may take a moment to appear.
+	var usageBody string
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/v1/usage", nil)
+		req.Header.Set("Authorization", "Bearer "+key.Plain)
+		resp, getErr := http.DefaultClient.Do(req)
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if usageBody = string(b); strings.Contains(usageBody, `"requests":1`) {
+			break
+		}
+	}
+	if !strings.Contains(usageBody, `"requests":1`) {
+		t.Errorf("GET /v1/usage = %s, want one request", usageBody)
+	}
+
 	cancel() // what SIGTERM does in main
 	select {
 	case runErr := <-errc:
@@ -135,7 +155,7 @@ func TestRun_ServesAndShutsDown(t *testing.T) {
 	}
 
 	// The successful request is in the log; the 401 is not (no client).
-	rows, err := st.Requests(context.Background(), c.ID, 10)
+	rows, err := st.Requests(context.Background(), c.ID, store.Cursor{}, 10)
 	st.Close()
 	if err != nil {
 		t.Fatal(err)

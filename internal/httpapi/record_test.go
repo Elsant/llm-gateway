@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/elsant/llm-gateway/internal/billing"
 	"github.com/elsant/llm-gateway/internal/gateway"
 	"github.com/elsant/llm-gateway/internal/pricing"
 	"github.com/elsant/llm-gateway/internal/provider/echo"
@@ -25,8 +26,7 @@ func fixed(model string, u gateway.Usage) gateway.Provider {
 func newLoggedServer(p gateway.Provider) (*Server, *logSink) {
 	s, _ := newTestServer(p)
 	sink := &logSink{}
-	s.Log = sink
-	s.Prices = pricing.Default
+	s.Billing = &billing.Service{Prices: pricing.Default, Store: sink, Logger: s.Logger}
 	s.DefaultModel = "claude-opus-5-5"
 	return s, sink
 }
@@ -108,7 +108,7 @@ func TestRecord_InsertFailureDoesNotFailRequest(t *testing.T) {
 	s, sink := newLoggedServer(echo.Provider{})
 	sink.err = errors.New("disk full")
 	var logs strings.Builder
-	s.Logger = newTextLogger(&logs)
+	s.Billing.Logger = newTextLogger(&logs)
 	rec := do(t, s.Handler(), http.MethodPost, "/v1/messages", `{"model": "echo", "max_tokens": 5, "messages": [{"role": "user", "content": "q"}]}`)
 	if rec.Code != http.StatusOK {
 		t.Errorf("status = %d: a lost log row must not fail a served request", rec.Code)
@@ -163,20 +163,6 @@ func TestRecord_BillsRequestedModelWhenAnswerIsUnknown(t *testing.T) {
 	do(t, s.Handler(), http.MethodPost, "/v1/messages", validBody)
 	if got := sink.only(t); got.Model != "claude-opus-5-5-20261201" || got.CostMicroUSD != 10*4+10*20 {
 		t.Errorf("row = %+v, want the answered model logged and the requested model's price", got)
-	}
-}
-
-func TestRecord_UnbilledIsLoudlyLogged(t *testing.T) {
-	s, _ := newLoggedServer(echo.Provider{})
-	s.Prices = pricing.Table{} // nothing has a price
-	var logs strings.Builder
-	s.Logger = newTextLogger(&logs)
-	o := &outcome{requested: "a", model: "b", usage: gateway.Usage{InputTokens: 1}}
-	if c := s.cost(context.Background(), o); c != 0 {
-		t.Errorf("cost = %d", c)
-	}
-	if !strings.Contains(logs.String(), "request not billed") {
-		t.Errorf("unpriced served request not logged:\n%s", logs.String())
 	}
 }
 

@@ -11,10 +11,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"go.uber.org/goleak"
 
 	"github.com/elsant/llm-gateway/internal/auth"
+	"github.com/elsant/llm-gateway/internal/billing"
 	"github.com/elsant/llm-gateway/internal/gateway"
 	"github.com/elsant/llm-gateway/internal/provider/echo"
 	"github.com/elsant/llm-gateway/internal/store"
@@ -52,11 +54,18 @@ func (m keyMap) ActiveKeyByHash(_ context.Context, hash []byte) (store.KeyOwner,
 	return store.KeyOwner{}, store.ErrNotFound
 }
 
-// logSink is an in-memory RequestLogger.
+// logSink is an in-memory billing.Store: it keeps the rows and answers
+// spend queries with a fixed amount.
 type logSink struct {
-	mu   sync.Mutex
-	rows []store.RequestLog
-	err  error
+	mu       sync.Mutex
+	rows     []store.RequestLog
+	err      error
+	spent    int64
+	spendErr error
+}
+
+func (l *logSink) ClientSpend(context.Context, int64, time.Time) (int64, error) {
+	return l.spent, l.spendErr
 }
 
 func (l *logSink) LogRequest(ctx context.Context, r store.RequestLog) error {
@@ -84,6 +93,7 @@ func newTestServer(p gateway.Provider) (*Server, *bytes.Buffer) {
 	return &Server{
 		Provider:     p,
 		Keys:         keyMap{string(testKey.Hash): testOwner},
+		Billing:      &billing.Service{}, // any model, free, not logged
 		DefaultModel: "default-model",
 		Logger:       slog.New(slog.NewJSONHandler(&logs, nil)),
 	}, &logs

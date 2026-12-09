@@ -1,25 +1,15 @@
 package httpapi
 
 import (
-	"context"
 	"net/http"
 	"time"
 
+	"github.com/elsant/llm-gateway/internal/billing"
 	"github.com/elsant/llm-gateway/internal/gateway"
-	"github.com/elsant/llm-gateway/internal/store"
 )
 
-// RequestLogger stores one row per request. *store.Store implements it.
-type RequestLogger interface {
-	LogRequest(ctx context.Context, r store.RequestLog) error
-}
-
-// recordTimeout bounds the log insert. It runs after the client has its
-// answer, so it only delays freeing the handler goroutine.
-const recordTimeout = 5 * time.Second
-
 // outcome collects what the request log needs while the handler runs.
-// Handlers fill it in; record turns it into a row when the handler returns.
+// Handlers fill it in; record hands it to billing when the handler returns.
 type outcome struct {
 	start     time.Time
 	requested string // the model that passed the allowlist
@@ -37,13 +27,13 @@ func (o *outcome) served(resp gateway.Response) {
 	o.usage = resp.Usage
 }
 
-// record writes the request log row. A failed insert is logged and
-// swallowed: the client already has its answer, and losing a log row is
-// better than failing a request that succeeded.
+// record turns the outcome into a request log row. The HTTP part is here
+// (final status, error type for statuses the handler didn't name); pricing
+// and the insert are billing's.
 func (s *Server) record(r *http.Request, rec *statusRecorder, o *outcome) {
 	caller, ok := CallerFrom(r.Context())
-	if !ok || s.Log == nil {
-		return
+	if !ok {
+		return // not authenticated: no client to bill
 	}
 	status := rec.status
 	if status == 0 {
@@ -53,56 +43,17 @@ func (s *Server) record(r *http.Request, rec *statusRecorder, o *outcome) {
 	if errType == "" && status >= 400 {
 		errType = errorTypeFor(status)
 	}
-	cost := s.cost(r.Context(), o)
-
-	// The client may be gone and r.Context() canceled; the row must still
-	// be written. WithoutCancel keeps the values (request ID) but drops the
-	// cancellation, and the timeout puts a bound back.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), recordTimeout)
-	defer cancel()
-	err := s.Log.LogRequest(ctx, store.RequestLog{
-		ClientID:     caller.ClientID,
-		APIKeyID:     caller.KeyID,
-		RequestID:    RequestID(r.Context()),
-		Model:        o.model,
-		Stream:       o.stream,
-		Status:       status,
-		ErrorType:    errType,
-		InputTokens:  o.usage.InputTokens,
-		OutputTokens: o.usage.OutputTokens,
-		CostMicroUSD: cost,
-		Duration:     time.Since(o.start),
+	s.Billing.Record(r.Context(), billing.Request{
+		Caller:    caller,
+		RequestID: RequestID(r.Context()),
+		Requested: o.requested,
+		Model:     o.model,
+		Stream:    o.stream,
+		Status:    status,
+		ErrorType: errType,
+		Usage:     o.usage,
+		Duration:  time.Since(o.start),
 	})
-	if err != nil {
-		s.logger().ErrorContext(ctx, "request log insert failed", "request_id", RequestID(ctx), "err", err)
-	}
-}
-
-// cost prices o's usage. It tries the model that answered (a hedge may
-// have answered with a cheaper one), then the model that passed the
-// allowlist. A served request is never silently recorded as free: if
-// neither has a price, that is logged as an error.
-func (s *Server) cost(ctx context.Context, o *outcome) int64 {
-	if s.Prices == nil {
-		return 0 // tests without a price table
-	}
-	if c, ok := s.Prices.Cost(o.model, o.usage); ok {
-		return c
-	}
-	c, ok := s.Prices.Cost(o.requested, o.usage)
-	if !ok && o.usage != (gateway.Usage{}) {
-		s.logger().ErrorContext(ctx, "request not billed: no price for the model",
-			"request_id", RequestID(ctx), "answered", o.model, "requested", o.requested)
-	}
-	return c
-}
-
-// estimateTokens guesses a token count from text, about 4 bytes per token
-// for English. Used only when a stream is cut off before the provider
-// reported usage: the tokens were generated and paid for upstream, and an
-// estimate is closer to the truth than zero.
-func estimateTokens(bytes int) int {
-	return (bytes + 3) / 4
 }
 
 // errorTypeFor names the error type of a status written without one known

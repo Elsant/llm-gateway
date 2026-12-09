@@ -832,3 +832,43 @@ extra query.
 `ParseUSD(FormatUSD(x)) == x` and that nothing parses negative.
 `FormatUSD` moved to `pricing` from `gatewayctl`, now that the server's 402
 message prints money too.
+
+## Day 26: a service layer, finally (`internal/billing`)
+
+Day 24 said "no service package yet: the only business logic is pricing".
+Day 25 changed that: the handler now checked an allowlist, read a spend,
+compared it with a budget, picked a price with a fallback and wrote a log
+row without cancellation. None of that is HTTP. So:
+
+    httpapi  HTTP: decode, auth, status codes, SSE, statusRecorder
+    billing  rules: allowlist, monthly budget, cost, request log
+    store    SQL (sqlc)
+
+- **`billing.Service`** with two calls around the provider:
+  `Admit(ctx, caller, model) error` before, `Record(ctx, Request)` after.
+  `Cost`, `EstimateTokens`, `MonthStart` moved with them.
+- **Errors as types, not statuses.** `*UnknownModelError` (with the sorted
+  supported list) and `*BudgetExceededError` (budget, spend, reset time);
+  anything else means "couldn't check". The handler's `writeAdmitError`
+  maps them with `errors.As` to 400 / 402 / 500. Billing never imports
+  `net/http`, so a gRPC API (week 7) maps the same errors to its own codes.
+- **Interfaces at the consumer, again.** `billing.Store` is two methods
+  (`ClientSpend`, `LogRequest`); `httpapi` lost its `RequestLogger` and
+  `SpendReader`. `*store.Store` satisfies everything, checked at compile
+  time with `var _ Store = (*store.Store)(nil)` in the tests.
+- **Zero value is useful:** `&billing.Service{}` allows every model for
+  free and logs nothing, which is what most handler tests want. But a client
+  with a budget and no `Store` is still refused: fail closed.
+- `Server.Billing` is required like `Keys` (`Handler()` panics without it).
+- **Tests moved to where the logic is.** Budget arithmetic, the UTC month,
+  price fallback, `WithoutCancel`, swallowed insert errors: unit tests in
+  `billing` with a fake store, no HTTP. `httpapi` keeps only the mapping
+  tests (402 body, 500 on a failed check, rows for each status) and the
+  stream tests, where usage really comes from the handler.
+
+**What I did not do:** a `service` package wrapping the provider call too
+(`Messages.Complete` doing admit + call + record). The streaming handler
+needs the chunks, the bytes sent and the client hang-up, all HTTP-level
+facts, so such a wrapper would leak HTTP back in or need callbacks. Two
+plain calls around the provider are simpler. "Without fanaticism," as the
+plan says.

@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/elsant/llm-gateway/internal/billing"
 	"github.com/elsant/llm-gateway/internal/gateway"
 	"github.com/elsant/llm-gateway/internal/httpapi"
 	"github.com/elsant/llm-gateway/internal/pricing"
@@ -112,10 +113,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, logger 
 	api := &httpapi.Server{
 		Provider:     provider,
 		Keys:         st,
-		Log:          st,
-		Spend:        st,
+		Billing:      &billing.Service{Prices: pricing.Default, Store: st, Logger: logger},
 		Health:       st.Ping,
-		Prices:       pricing.Default,
 		DefaultModel: cfg.model,
 		Logger:       logger,
 	}

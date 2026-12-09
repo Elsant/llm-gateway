@@ -96,6 +96,7 @@ cmd/server/                      HTTP server entrypoint: flags, http.Server time
 cmd/gatewayctl/                  admin CLI: migrations, clients, API keys, usage
 internal/auth/                   API key generation, hashing, extraction from requests
 internal/httpapi/                HTTP API: POST /v1/messages (JSON and SSE), auth, request log, middleware
+internal/billing/                service layer: model allowlist, monthly budgets, cost, request log (no HTTP)
 internal/pricing/                per-model prices (micro-USD), cost of a request; doubles as the model allowlist
 internal/config/                 flags + environment -> Config
 internal/gateway/                Provider interface, Request/Response, APIError and sentinel errors

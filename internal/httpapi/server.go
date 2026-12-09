@@ -11,10 +11,9 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
-	"time"
 
+	"github.com/elsant/llm-gateway/internal/billing"
 	"github.com/elsant/llm-gateway/internal/gateway"
-	"github.com/elsant/llm-gateway/internal/pricing"
 )
 
 // Server holds the dependencies of the handlers. Build one with its fields
@@ -24,23 +23,14 @@ type Server struct {
 	// Keys authenticates /v1/messages. Required: there is no anonymous mode,
 	// since every request spends the gateway's own provider credit.
 	Keys KeyStore
-	// Prices is the model allowlist and the cost table: a request for a
-	// model without a price is rejected. nil allows any model at cost 0
-	// (tests only).
-	Prices pricing.Table
-	// Log receives one row per authenticated request. nil = not logged.
-	Log RequestLogger
-	// Spend reads month-to-date spend for clients with a budget. If it is
-	// nil, a client with a budget is refused (500) rather than served
-	// without a check: a forgotten dependency must not lift a spending cap.
-	Spend SpendReader
+	// Billing admits requests (model allowlist, budget) and records them
+	// with their cost. Required, like Keys.
+	Billing *billing.Service
 	// Health, if set, is checked by GET /healthz (the database ping).
 	Health func(context.Context) error
 	// DefaultModel is used when a request has no "model".
 	DefaultModel string
 	Logger       *slog.Logger
-
-	now func() time.Time // tests freeze the clock; nil = time.Now
 }
 
 // Handler returns the routes wrapped in the middleware chain.
@@ -52,8 +42,8 @@ type Server struct {
 // a method is more specific than the same path without one, so "POST
 // /v1/messages" still wins for POST.
 func (s *Server) Handler() http.Handler {
-	if s.Keys == nil {
-		panic("httpapi: Server.Keys is required") // a wiring mistake, caught at startup
+	if s.Keys == nil || s.Billing == nil {
+		panic("httpapi: Server.Keys and Server.Billing are required") // a wiring mistake, caught at startup
 	}
 	mux := http.NewServeMux()
 	mux.Handle("POST /v1/messages", s.authenticate(http.HandlerFunc(s.handleMessages)))

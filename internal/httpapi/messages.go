@@ -5,12 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
+	"github.com/elsant/llm-gateway/internal/billing"
 	"github.com/elsant/llm-gateway/internal/gateway"
 )
 
@@ -107,14 +106,9 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		err.write(w)
 		return
 	}
-	if s.Prices != nil && !s.Prices.Known(req.Model) {
-		e := badRequest("unknown model, see fields")
-		e.fields = map[string]string{"model": "not served by this gateway; supported: " + strings.Join(slices.Sorted(maps.Keys(s.Prices)), ", ")}
-		e.write(w)
-		return
-	}
-	if err := s.checkBudget(r.Context()); err != nil {
-		err.write(w)
+	caller, _ := CallerFrom(r.Context()) // set by authenticate
+	if err := s.Billing.Admit(r.Context(), caller, req.Model); err != nil {
+		o.errType = s.writeAdmitError(w, r, err)
 		return
 	}
 
@@ -196,7 +190,7 @@ func (s *Server) streamMessages(w http.ResponseWriter, r *http.Request, req gate
 			prompt += len(m.Text)
 		}
 		prompt += len(req.System)
-		o.usage = gateway.Usage{InputTokens: estimateTokens(prompt), OutputTokens: estimateTokens(sent)}
+		o.usage = gateway.Usage{InputTokens: billing.EstimateTokens(prompt), OutputTokens: billing.EstimateTokens(sent)}
 	}
 	for chunk := range chunks {
 		switch {
@@ -237,6 +231,32 @@ type doneEvent struct {
 	Model      string `json:"model"`
 	StopReason string `json:"stop_reason"`
 	Usage      usage  `json:"usage"`
+}
+
+// writeAdmitError maps a refusal of billing.Admit to a response and
+// returns the error type it wrote.
+func (s *Server) writeAdmitError(w http.ResponseWriter, r *http.Request, err error) string {
+	var (
+		unknown *billing.UnknownModelError
+		budget  *billing.BudgetExceededError
+	)
+	switch {
+	case errors.As(err, &unknown):
+		e := badRequest("unknown model, see fields")
+		e.fields = map[string]string{"model": "not served by this gateway; supported: " + strings.Join(unknown.Supported, ", ")}
+		e.write(w)
+		return errInvalidRequest
+	case errors.As(err, &budget):
+		// 402, not 429: retrying soon won't help, the budget resets on the
+		// first of the month (or when an admin raises it).
+		writeError(w, http.StatusPaymentRequired, errBudgetExceeded, budget.Error())
+		return errBudgetExceeded
+	default:
+		// Couldn't check: refuse rather than serve over a budget.
+		s.logger().ErrorContext(r.Context(), "admission check failed", "err", err)
+		writeError(w, http.StatusInternalServerError, errInternal, "internal error")
+		return errInternal
+	}
 }
 
 // writeProviderError maps a provider failure to a response. Details stay in

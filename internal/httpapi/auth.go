@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/elsant/llm-gateway/internal/auth"
+	"github.com/elsant/llm-gateway/internal/logctx"
 	"github.com/elsant/llm-gateway/internal/ratelimit"
 	"github.com/elsant/llm-gateway/internal/store"
 )
@@ -53,6 +54,7 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 		}
 		ctx := context.WithValue(r.Context(), callerKey{}, owner)
 		ctx = ratelimit.WithClient(ctx, strconv.FormatInt(owner.ClientID, 10))
+		ctx = logctx.With(ctx, "client_id", owner.ClientID)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

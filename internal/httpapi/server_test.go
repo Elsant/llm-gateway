@@ -352,3 +352,31 @@ func TestRecoverPanics_AbortHandlerPropagates(t *testing.T) {
 	}()
 	do(t, s.Handler(), http.MethodPost, "/v1/messages", validBody)
 }
+
+func TestLogsCarryRequestAndClient(t *testing.T) {
+	// "provider failed" is logged deep in the handler, without passing any
+	// IDs: logctx adds them from the context.
+	s, logs := newTestServer(failing(errors.New("dial tcp: refused")))
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(validBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+testKey.Plain)
+	req.Header.Set("X-Request-ID", "trace-1")
+	s.Handler().ServeHTTP(httptest.NewRecorder(), req)
+
+	var found bool
+	for line := range strings.Lines(logs.String()) {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatal(err)
+		}
+		if entry["msg"] == "provider failed" {
+			found = true
+			if entry["request_id"] != "trace-1" || entry["client_id"] != 42.0 {
+				t.Errorf("provider failure logged without IDs: %s", line)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("no provider failure logged:\n%s", logs)
+	}
+}

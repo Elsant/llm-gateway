@@ -166,12 +166,30 @@ func TestRecord_BillsRequestedModelWhenAnswerIsUnknown(t *testing.T) {
 	}
 }
 
-func TestHealth_Unavailable(t *testing.T) {
+func TestProbes(t *testing.T) {
 	s, _ := newTestServer(echo.Provider{})
-	s.Health = func(context.Context) error { return errors.New("db down") }
-	rec := do(t, s.Handler(), http.MethodGet, "/healthz", "")
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Errorf("status = %d, want 503", rec.Code)
+	var dbErr error
+	s.Ready = func(context.Context) error { return dbErr }
+	h := s.Handler()
+	probe := func(path string) int { return do(t, h, http.MethodGet, path, "").Code }
+
+	if probe("/healthz") != 200 || probe("/readyz") != 200 {
+		t.Fatal("healthy server not live and ready")
+	}
+	dbErr = errors.New("db down")
+	if got := probe("/readyz"); got != http.StatusServiceUnavailable {
+		t.Errorf("readyz with the database down: %d, want 503", got)
+	}
+	if got := probe("/healthz"); got != 200 {
+		t.Errorf("healthz with the database down: %d, want 200 (a restart won't fix the database)", got)
+	}
+	dbErr = nil
+	s.Drain()
+	if got := probe("/readyz"); got != http.StatusServiceUnavailable {
+		t.Errorf("readyz while draining: %d, want 503", got)
+	}
+	if got := do(t, h, http.MethodPost, "/v1/messages", validBody).Code; got != 200 {
+		t.Errorf("request while draining: %d, want it still served", got)
 	}
 }
 

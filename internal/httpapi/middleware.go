@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"runtime/debug"
 	"time"
+
+	"github.com/elsant/llm-gateway/internal/logctx"
 )
 
 // middleware wraps a handler with behavior that runs around it. It is just
@@ -28,7 +30,7 @@ func (s *Server) logger() *slog.Logger {
 	if s.Logger == nil {
 		return slog.New(slog.DiscardHandler)
 	}
-	return s.Logger
+	return slog.New(logctx.NewHandler(s.Logger.Handler())) // no-op if already wrapped
 }
 
 type requestIDKey struct{}
@@ -45,7 +47,8 @@ var validRequestID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
 // withRequestID gives every request an ID: the client's X-Request-ID if it
 // sent a sane one (so a trace spans services), otherwise a random one. The
-// ID is echoed in the response header and attached to every log line.
+// ID is echoed in the response header and, through logctx, attached to every
+// line logged with the request's context, in any package.
 func (s *Server) withRequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get("X-Request-ID")
@@ -55,7 +58,9 @@ func (s *Server) withRequestID(next http.Handler) http.Handler {
 			id = hex.EncodeToString(b[:])
 		}
 		w.Header().Set("X-Request-ID", id)
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDKey{}, id)))
+		ctx := context.WithValue(r.Context(), requestIDKey{}, id)
+		ctx = logctx.With(ctx, "request_id", id)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
@@ -95,8 +100,9 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 		if rec.status == 0 {
 			rec.status = http.StatusOK // handler wrote nothing at all
 		}
+		// request_id comes from the context (logctx); client_id is not
+		// there: authenticate adds it to a context below this one.
 		s.logger().Log(r.Context(), slogLevel(rec.status), "request",
-			"request_id", RequestID(r.Context()),
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", rec.status,
@@ -130,7 +136,7 @@ func (s *Server) recoverPanics(next http.Handler) http.Handler {
 			if v == http.ErrAbortHandler { //nolint:errorlint // sentinel compared as a panic value, not a wrapped error
 				panic(v) // the documented way to abort a response; let net/http handle it
 			}
-			s.logger().ErrorContext(r.Context(), "panic", "request_id", RequestID(r.Context()), "panic", v, "stack", string(debug.Stack()))
+			s.logger().ErrorContext(r.Context(), "panic", "panic", v, "stack", string(debug.Stack()))
 			// If the handler already started the body this header is
 			// ignored and the client sees a truncated response; still logged.
 			writeError(w, http.StatusInternalServerError, errInternal, "internal error")

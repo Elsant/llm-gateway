@@ -12,16 +12,18 @@ import (
 	"time"
 
 	"github.com/elsant/llm-gateway/internal/auth"
+	"github.com/elsant/llm-gateway/internal/logctx"
+	"github.com/elsant/llm-gateway/internal/provider/registry"
 	"github.com/elsant/llm-gateway/internal/ratelimit"
 	"github.com/elsant/llm-gateway/internal/store"
 	"github.com/elsant/llm-gateway/internal/store/storetest"
 )
 
-func env(vars map[string]string) func(string) string {
+func envOf(vars map[string]string) func(string) string {
 	return func(k string) string { return vars[k] }
 }
 
-var withDB = env(map[string]string{envDatabaseURL: "postgres://localhost/x"})
+var withDB = envOf(map[string]string{envDatabaseURL: "postgres://localhost/x"})
 
 func TestLoadConfig(t *testing.T) {
 	cfg, err := loadConfig([]string{"-addr", "127.0.0.1:9", "-provider", "echo", "-request-timeout", "5s"}, withDB, io.Discard)
@@ -45,11 +47,71 @@ func TestLoadConfig(t *testing.T) {
 			t.Errorf("loadConfig(%q) succeeded, want an error", args)
 		}
 	}
-	if _, err := loadConfig(nil, env(nil), io.Discard); err == nil || !strings.Contains(err.Error(), "database-url") {
+	if _, err := loadConfig(nil, envOf(nil), io.Discard); err == nil || !strings.Contains(err.Error(), "database-url") {
 		t.Errorf("no database URL: err = %v", err)
 	}
 	if _, err := loadConfig([]string{"-h"}, withDB, io.Discard); !errors.Is(err, flag.ErrHelp) {
 		t.Errorf("-h: err = %v, want flag.ErrHelp", err)
+	}
+}
+
+func TestLoadConfig_Env(t *testing.T) {
+	vars := map[string]string{
+		envDatabaseURL:              "postgres://db/x",
+		"GATEWAY_ADDR":              ":9000",
+		"GATEWAY_PROVIDER":          "echo",
+		"GATEWAY_RATE":              "2.5",
+		"GATEWAY_BURST":             "3",
+		"GATEWAY_REQUEST_TIMEOUT":   "10s",
+		"GATEWAY_DRAIN_DELAY":       "5s",
+		"LOG_LEVEL":                 "debug",
+		"LOG_FORMAT":                "text",
+		registry.EnvAnthropicAPIKey: "sk-test",
+	}
+	cfg, err := loadConfig(nil, envOf(vars), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.addr != ":9000" || cfg.providers != "echo" || cfg.rate != 2.5 || cfg.burst != 3 || cfg.requestTimeout != 10*time.Second ||
+		cfg.drainDelay != 5*time.Second || cfg.logLevel != slog.LevelDebug || cfg.logFormat != "text" || cfg.anthropicAPIKey != "sk-test" {
+		t.Errorf("cfg = %+v", cfg)
+	}
+
+	// A flag wins over its variable.
+	cfg, err = loadConfig([]string{"-addr", ":1", "-log-level", "warn"}, envOf(vars), io.Discard)
+	if err != nil || cfg.addr != ":1" || cfg.logLevel != slog.LevelWarn {
+		t.Errorf("flags over env: %+v, %v", cfg, err)
+	}
+}
+
+func TestLoadConfig_ReportsEveryError(t *testing.T) {
+	_, err := loadConfig([]string{"-log-format", "xml"}, envOf(map[string]string{
+		"GATEWAY_RATE":            "fast",
+		"GATEWAY_REQUEST_TIMEOUT": "30",
+		"LOG_LEVEL":               "loud",
+	}), io.Discard)
+	if err == nil {
+		t.Fatal("bad config accepted")
+	}
+	for _, want := range []string{`GATEWAY_RATE="fast"`, `GATEWAY_REQUEST_TIMEOUT="30"`, `LOG_LEVEL="loud"`, "-log-format", "DATABASE_URL"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error does not mention %s:\n%v", want, err)
+		}
+	}
+}
+
+func TestNewLogger(t *testing.T) {
+	var buf strings.Builder
+	logger := newLogger(&buf, "json", slog.LevelWarn)
+	logger.Info("hidden")
+	logger.WarnContext(logctx.With(context.Background(), "request_id", "r1"), "shown")
+	if out := buf.String(); strings.Contains(out, "hidden") || !strings.Contains(out, `"request_id":"r1"`) {
+		t.Errorf("log output:\n%s", out)
+	}
+	buf.Reset()
+	newLogger(&buf, "text", slog.LevelInfo).Info("plain")
+	if !strings.HasPrefix(buf.String(), "time=") {
+		t.Errorf("text format: %q", buf.String())
 	}
 }
 
@@ -87,8 +149,8 @@ func TestRun_ServesAndShutsDown(t *testing.T) {
 	addrc := make(chan string, 1)
 	errc := make(chan error, 1)
 	go func() {
-		errc <- run(ctx, []string{"-addr", "127.0.0.1:0", "-provider", "echo", "-database-url", dbURL}, env(nil),
-			slog.New(slog.DiscardHandler), func(addr string) { addrc <- addr })
+		errc <- run(ctx, []string{"-addr", "127.0.0.1:0", "-provider", "echo", "-database-url", dbURL}, envOf(nil),
+			io.Discard, func(addr string) { addrc <- addr })
 	}()
 
 	var addr string
@@ -118,6 +180,11 @@ func TestRun_ServesAndShutsDown(t *testing.T) {
 	}
 	if status, _ := post(auth.NewKey().Plain); status != http.StatusUnauthorized {
 		t.Errorf("unknown key: %d, want 401", status)
+	}
+	if resp, getErr := http.Get("http://" + addr + "/readyz"); getErr != nil || resp.StatusCode != http.StatusOK {
+		t.Errorf("readyz with the database up: %v %v", resp, getErr)
+	} else {
+		_ = resp.Body.Close()
 	}
 
 	// The client's own view of the log. The row is inserted after the

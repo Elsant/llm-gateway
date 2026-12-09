@@ -164,11 +164,32 @@ newest requests first, `limit` 1 to 100 (default 20); pass `next_cursor` back
 as `cursor` for the next page, it is absent on the last one. Money is integer
 micro-USD (millionths of a dollar).
 
-`GET /healthz` (no key) returns `{"status":"ok"}`, or 503 when the database is
-down. Server flags: `-addr` (default `127.0.0.1:8080`), `-database-url`
-(default `$DATABASE_URL`), `-provider`, `-model`, `-hedge-delay`, `-rate` and
-`-burst` (per-client limit, default 1/s with bursts of 10), `-request-timeout`,
-`-shutdown-timeout`. SIGINT/SIGTERM shut down gracefully.
+Probes (no key): `GET /healthz` is liveness, `{"status":"ok"}` whenever the
+process serves HTTP; `GET /readyz` is readiness, 503 when the database is
+down or the server is draining for shutdown.
+
+### Server configuration
+
+Every flag has an environment variable; a flag wins over its variable.
+Invalid values stop the server at startup, all reported at once.
+
+| Flag | Variable | Default | |
+|------|----------|---------|-|
+| `-addr` | `GATEWAY_ADDR` | `127.0.0.1:8080` | `:8080` for all interfaces |
+| `-database-url` | `DATABASE_URL` | (required) | Postgres URL |
+| `-provider` | `GATEWAY_PROVIDER` | `anthropic` | `anthropic`, `echo`, or a comma-separated list to hedge |
+| `-model` | `GATEWAY_MODEL` | `claude-opus-5-5` | model when a request has none |
+| `-hedge-delay` | `GATEWAY_HEDGE_DELAY` | `2s` | start the next provider after this long |
+| `-rate`, `-burst` | `GATEWAY_RATE`, `GATEWAY_BURST` | `1`, `10` | per-client requests/s and burst (`-rate 0` = off) |
+| `-request-timeout` | `GATEWAY_REQUEST_TIMEOUT` | `2m` | bound for one request, streams included |
+| `-shutdown-timeout` | `GATEWAY_SHUTDOWN_TIMEOUT` | `30s` | time in-flight requests get on shutdown |
+| `-drain-delay` | `GATEWAY_DRAIN_DELAY` | `0` | fail `/readyz` this long before closing the listener (e.g. `5s` behind a load balancer) |
+| `-log-level` | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
+| `-log-format` | `LOG_FORMAT` | `json` | `json` or `text` |
+| | `ANTHROPIC_API_KEY` | | environment only, never a flag |
+
+Logs are structured (`log/slog`); every line written while serving a request
+carries its `request_id`, and `client_id` once the key is checked.
 
 `gatewayctl` commands: `migrate`, `create-client NAME`, `create-key CLIENT`,
 `revoke-key KEY_ID`, `set-budget CLIENT USD|none`, `usage [-since 24h] CLIENT`.

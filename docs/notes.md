@@ -974,3 +974,62 @@ Checkpoint of month 1 (from the plan), for me to tick off by hand:
 - [ ] First applications to mid+/senior Go roles
 - [ ] Reading from week 4 still open: chi's source (middleware chaining,
   `Mux` vs `http.ServeMux`), *Let's Go Further* chapters 1-14.
+
+## Day 29 (week 5 starts): configuration, context logging, probes
+
+### Configuration from the environment, validated at startup
+- Every server flag got a variable (`GATEWAY_ADDR`, `GATEWAY_RATE`, ...,
+  `DATABASE_URL`, `LOG_LEVEL`, `LOG_FORMAT`): containers are configured with
+  the environment, people at a terminal with flags. The variable becomes the
+  flag's default, so the flag wins and `-h` shows both.
+- No envconfig library: a small `env` type with a generic
+  `parse[T](e, name, def, parseFn)`, one line per setting. Go generics
+  earn their keep here: `time.ParseDuration`, `strconv.Atoi`, a float and a
+  `slog.Level` parser through the same function.
+- **Every error at once.** A malformed variable doesn't stop parsing; it is
+  collected, the semantic checks run too, and `errors.Join` reports all of
+  them:
+
+      invalid configuration:
+      GATEWAY_RATE="fast": strconv.ParseFloat: parsing "fast": invalid syntax
+      -database-url or DATABASE_URL is required (...)
+      -log-format must be json or text, got "xml"
+
+  Fixing a deployment one error per restart is how an outage gets longer.
+- `ANTHROPIC_API_KEY` stays environment-only: flags show up in `ps` and in
+  shell history.
+- `fs.TextVar` takes any `encoding.TextUnmarshaler`, and `slog.Level` is one:
+  `-log-level debug` (or `warn+2`) needs no custom flag type.
+
+### `internal/logctx`: request IDs in every log line
+- Problem: the request ID lived in the HTTP middleware; code below it
+  (billing, provider errors) either got it passed explicitly or logged
+  without it.
+- `logctx.With(ctx, "request_id", id)` stores attributes in the context; a
+  `slog.Handler` wrapper adds them to every record logged with that ctx
+  (`logger.ErrorContext(ctx, ...)`). The request middleware adds
+  `request_id`, `authenticate` adds `client_id`. The explicit
+  `"request_id"` arguments are gone.
+- Rails comparison: `ActiveSupport::TaggedLogging` + `request_id`, but
+  carried by `context.Context` instead of thread-local state, which in Go
+  doesn't exist (goroutines have no identity on purpose).
+- Details that matter: `With` clones the parent's slice before appending
+  (two sibling contexts appending to one backing array would overwrite each
+  other; there is a test); `Handle` clones the record before adding
+  attributes; wrapping twice is a no-op, so nothing is logged twice.
+- `testing/slogtest` runs slog's own conformance suite against the wrapper
+  (groups, empty attributes, `WithAttrs`). Free test coverage for a handler.
+- Caveat: only `...Context` logging methods see the attributes. `Info(msg)`
+  without a ctx can't.
+
+### Liveness vs readiness
+- `/healthz` = liveness: the process serves HTTP, nothing more. It used to
+  ping the database; that is wrong for a liveness probe, since a database
+  outage would fail it on every replica and the orchestrator would restart
+  them all: no fix, dropped streams.
+- `/readyz` = readiness: database ping, and 503 while draining.
+- **Draining** on SIGTERM: `api.Drain()` makes `/readyz` fail, then
+  `-drain-delay` (0 by default, ~5 s behind a load balancer) gives the
+  balancer time to notice before `Shutdown` closes the listener. Without it,
+  requests already routed to this replica hit a closed port. In-flight
+  requests are served throughout; then `Shutdown` waits for them, as before.

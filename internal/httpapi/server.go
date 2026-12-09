@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 
 	"github.com/elsant/llm-gateway/internal/billing"
 	"github.com/elsant/llm-gateway/internal/gateway"
@@ -29,11 +30,15 @@ type Server struct {
 	// History serves GET /v1/usage and GET /v1/requests, a client's view of
 	// its own request log. nil = those routes don't exist.
 	History History
-	// Health, if set, is checked by GET /healthz (the database ping).
-	Health func(context.Context) error
+	// Ready, if set, is checked by GET /readyz (the database ping).
+	Ready func(context.Context) error
 	// DefaultModel is used when a request has no "model".
 	DefaultModel string
-	Logger       *slog.Logger
+	// Logger is wrapped in a logctx.Handler, so lines logged with a
+	// request's context carry its request_id and client_id.
+	Logger *slog.Logger
+
+	draining atomic.Bool
 }
 
 // Handler returns the routes wrapped in the middleware chain.
@@ -57,8 +62,10 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("GET /v1/requests", s.authenticate(http.HandlerFunc(s.handleRequests)))
 		mux.HandleFunc("/v1/requests", methodNotAllowed(http.MethodGet, http.MethodHead))
 	}
-	mux.HandleFunc("GET /healthz", s.handleHealth) // GET also matches HEAD
+	mux.HandleFunc("GET /healthz", handleLive) // GET also matches HEAD
 	mux.HandleFunc("/healthz", methodNotAllowed(http.MethodGet, http.MethodHead))
+	mux.HandleFunc("GET /readyz", s.handleReady)
+	mux.HandleFunc("/readyz", methodNotAllowed(http.MethodGet, http.MethodHead))
 	mux.HandleFunc("/", handleNotFound)
 
 	// Outermost first: the request ID exists before anything logs, and the
@@ -66,10 +73,29 @@ func (s *Server) Handler() http.Handler {
 	return chain(mux, s.withRequestID, s.logRequests, s.recoverPanics)
 }
 
-func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	if s.Health != nil {
-		if err := s.Health(r.Context()); err != nil {
-			s.logger().ErrorContext(r.Context(), "health check failed", "err", err)
+// Drain makes /readyz fail from now on, so a load balancer stops sending
+// new requests before the server shuts down. Requests keep being served.
+func (s *Server) Drain() { s.draining.Store(true) }
+
+// handleLive answers liveness probes: the process is up and serving HTTP.
+// It deliberately checks nothing else. If it pinged the database, a
+// database outage would fail every replica's liveness probe and the
+// orchestrator would restart them all, which fixes nothing and drops
+// in-flight streams.
+func handleLive(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// handleReady answers readiness probes: should this replica get traffic?
+// Not while draining for shutdown, and not without its database.
+func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	if s.draining.Load() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "draining"})
+		return
+	}
+	if s.Ready != nil {
+		if err := s.Ready(r.Context()); err != nil {
+			s.logger().ErrorContext(r.Context(), "readiness check failed", "err", err)
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
 			return
 		}

@@ -2,12 +2,16 @@
 //
 // Usage:
 //
-//	server -database-url postgres://... [-addr 127.0.0.1:8080] [-provider anthropic|echo[,...]]
+//	server [-addr 127.0.0.1:8080] [-provider anthropic|echo[,...]] [flags]
+//
+// Every flag can also be set through an environment variable (see -h); a
+// flag wins over its variable. That is how a container is configured. The
+// anthropic provider reads its key from ANTHROPIC_API_KEY only, never from
+// a flag (flags show up in ps and shell history). Invalid settings stop the
+// server at startup, all reported at once.
 //
 // Every request to /v1/messages needs an API key (create one with
-// gatewayctl). The anthropic provider reads its key from ANTHROPIC_API_KEY,
-// the database URL may come from DATABASE_URL. SIGINT or SIGTERM starts a
-// graceful shutdown.
+// gatewayctl). SIGINT or SIGTERM starts a graceful shutdown.
 package main
 
 import (
@@ -21,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -28,23 +33,24 @@ import (
 	"github.com/elsant/llm-gateway/internal/billing"
 	"github.com/elsant/llm-gateway/internal/gateway"
 	"github.com/elsant/llm-gateway/internal/httpapi"
+	"github.com/elsant/llm-gateway/internal/logctx"
 	"github.com/elsant/llm-gateway/internal/pricing"
 	"github.com/elsant/llm-gateway/internal/provider/registry"
 	"github.com/elsant/llm-gateway/internal/ratelimit"
 	"github.com/elsant/llm-gateway/internal/store"
 )
 
-// envDatabaseURL is the fallback for -database-url.
+// envDatabaseURL is the conventional name, kept without the GATEWAY_ prefix.
 const envDatabaseURL = "DATABASE_URL"
 
 func main() {
 	// SIGTERM is what Docker and Kubernetes send; SIGINT is Ctrl+C.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	err := run(ctx, os.Args[1:], os.Getenv, logger, nil)
+	err := run(ctx, os.Args[1:], os.Getenv, os.Stderr, nil)
 	stop()
 	if err != nil && !errors.Is(err, flag.ErrHelp) {
-		logger.Error("server failed", "err", err)
+		// The configured logger may not exist yet (bad config): plain JSON.
+		slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("server failed", "err", err)
 		os.Exit(1)
 	}
 }
@@ -60,45 +66,125 @@ type config struct {
 	burst           int
 	requestTimeout  time.Duration
 	shutdownTimeout time.Duration
+	drainDelay      time.Duration
+	logLevel        slog.Level
+	logFormat       string
 	anthropicAPIKey string
 }
 
+// env reads defaults from the environment, collecting every malformed value
+// instead of stopping at the first: fixing a deployment one error per
+// restart is slow.
+type env struct {
+	getenv func(string) string
+	errs   []error
+}
+
+func (e *env) str(name, def string) string {
+	if v := e.getenv(name); v != "" {
+		return v
+	}
+	return def
+}
+
+// parse reads name with parseFn; def if unset, def and an error if malformed.
+func parse[T any](e *env, name string, def T, parseFn func(string) (T, error)) T {
+	v := e.getenv(name)
+	if v == "" {
+		return def
+	}
+	got, err := parseFn(v)
+	if err != nil {
+		e.errs = append(e.errs, fmt.Errorf("%s=%q: %w", name, v, err))
+		return def
+	}
+	return got
+}
+
+func parseFloat(s string) (float64, error) { return strconv.ParseFloat(s, 64) }
+
+func parseLevel(s string) (slog.Level, error) {
+	var l slog.Level
+	err := l.UnmarshalText([]byte(s)) // debug, info, warn, error, or e.g. "info+2"
+	return l, err
+}
+
 func loadConfig(args []string, getenv func(string) string, output io.Writer) (config, error) {
+	e := &env{getenv: getenv}
 	cfg := config{anthropicAPIKey: getenv(registry.EnvAnthropicAPIKey)}
 	fs := flag.NewFlagSet("server", flag.ContinueOnError)
 	fs.SetOutput(output)
-	fs.StringVar(&cfg.addr, "addr", "127.0.0.1:8080", "listen address (\":8080\" for all interfaces)")
-	fs.StringVar(&cfg.databaseURL, "database-url", getenv(envDatabaseURL), "Postgres URL (default $"+envDatabaseURL+")")
-	fs.StringVar(&cfg.providers, "provider", "anthropic", "provider: anthropic or echo; a comma-separated list hedges across them")
-	fs.StringVar(&cfg.model, "model", "claude-opus-5-5", "model used when a request has none")
-	fs.DurationVar(&cfg.hedgeDelay, "hedge-delay", 2*time.Second, "with several providers: start the next one after this long")
-	fs.Float64Var(&cfg.rate, "rate", 1, "requests per second per client, sustained (0 = no limit)")
-	fs.IntVar(&cfg.burst, "burst", 10, "requests a client may make at once before -rate applies")
-	fs.DurationVar(&cfg.requestTimeout, "request-timeout", 2*time.Minute, "upper bound for one request to the provider, streaming included")
-	fs.DurationVar(&cfg.shutdownTimeout, "shutdown-timeout", 30*time.Second, "how long in-flight requests get to finish on shutdown")
+	usage := func(text, envName string) string { return text + " (env " + envName + ")" }
+
+	fs.StringVar(&cfg.addr, "addr", e.str("GATEWAY_ADDR", "127.0.0.1:8080"),
+		usage(`listen address; ":8080" for all interfaces`, "GATEWAY_ADDR"))
+	fs.StringVar(&cfg.databaseURL, "database-url", e.str(envDatabaseURL, ""),
+		usage("Postgres URL", envDatabaseURL))
+	fs.StringVar(&cfg.providers, "provider", e.str("GATEWAY_PROVIDER", "anthropic"),
+		usage("provider: anthropic or echo; a comma-separated list hedges across them", "GATEWAY_PROVIDER"))
+	fs.StringVar(&cfg.model, "model", e.str("GATEWAY_MODEL", "claude-opus-5-5"),
+		usage("model used when a request has none", "GATEWAY_MODEL"))
+	fs.DurationVar(&cfg.hedgeDelay, "hedge-delay", parse(e, "GATEWAY_HEDGE_DELAY", 2*time.Second, time.ParseDuration),
+		usage("with several providers: start the next one after this long", "GATEWAY_HEDGE_DELAY"))
+	fs.Float64Var(&cfg.rate, "rate", parse(e, "GATEWAY_RATE", 1.0, parseFloat),
+		usage("requests per second per client, sustained (0 = no limit)", "GATEWAY_RATE"))
+	fs.IntVar(&cfg.burst, "burst", parse(e, "GATEWAY_BURST", 10, strconv.Atoi),
+		usage("requests a client may make at once before -rate applies", "GATEWAY_BURST"))
+	fs.DurationVar(&cfg.requestTimeout, "request-timeout", parse(e, "GATEWAY_REQUEST_TIMEOUT", 2*time.Minute, time.ParseDuration),
+		usage("upper bound for one request to the provider, streaming included", "GATEWAY_REQUEST_TIMEOUT"))
+	fs.DurationVar(&cfg.shutdownTimeout, "shutdown-timeout", parse(e, "GATEWAY_SHUTDOWN_TIMEOUT", 30*time.Second, time.ParseDuration),
+		usage("how long in-flight requests get to finish on shutdown", "GATEWAY_SHUTDOWN_TIMEOUT"))
+	fs.DurationVar(&cfg.drainDelay, "drain-delay", parse(e, "GATEWAY_DRAIN_DELAY", 0, time.ParseDuration),
+		usage("on shutdown, fail /readyz this long before refusing connections (e.g. 5s behind a load balancer)", "GATEWAY_DRAIN_DELAY"))
+	fs.TextVar(&cfg.logLevel, "log-level", parse(e, "LOG_LEVEL", slog.LevelInfo, parseLevel),
+		usage("debug, info, warn or error", "LOG_LEVEL"))
+	fs.StringVar(&cfg.logFormat, "log-format", e.str("LOG_FORMAT", "json"),
+		usage("json or text", "LOG_FORMAT"))
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
-	switch {
-	case fs.NArg() > 0:
-		return config{}, fmt.Errorf("unexpected arguments: %q", fs.Args())
-	case cfg.databaseURL == "":
-		return config{}, errors.New("-database-url or " + envDatabaseURL + " is required (API keys and the request log live there)")
-	case cfg.requestTimeout <= 0 || cfg.shutdownTimeout <= 0:
-		return config{}, errors.New("-request-timeout and -shutdown-timeout must be positive")
-	case cfg.rate < 0 || (cfg.rate > 0 && cfg.burst < 1):
-		return config{}, errors.New("-rate must not be negative, and -burst must be at least 1 when -rate is set")
+
+	// Validate everything, report everything: fail at startup, not an hour
+	// later on the first request that needs the bad value.
+	errs := e.errs
+	check := func(bad bool, msg string) {
+		if bad {
+			errs = append(errs, errors.New(msg))
+		}
+	}
+	check(fs.NArg() > 0, fmt.Sprintf("unexpected arguments: %q", fs.Args()))
+	check(cfg.databaseURL == "", "-database-url or "+envDatabaseURL+" is required (API keys and the request log live there)")
+	check(cfg.requestTimeout <= 0 || cfg.shutdownTimeout <= 0, "-request-timeout and -shutdown-timeout must be positive")
+	check(cfg.drainDelay < 0, "-drain-delay must not be negative")
+	check(cfg.rate < 0 || (cfg.rate > 0 && cfg.burst < 1), "-rate must not be negative, and -burst must be at least 1 when -rate is set")
+	check(cfg.logFormat != "json" && cfg.logFormat != "text", fmt.Sprintf("-log-format must be json or text, got %q", cfg.logFormat))
+	if err := errors.Join(errs...); err != nil {
+		return config{}, fmt.Errorf("invalid configuration:\n%w", err)
 	}
 	return cfg, nil
 }
 
-// run serves until ctx is done, then shuts down gracefully. ready, if not
-// nil, receives the listening address (tests listen on ":0").
-func run(ctx context.Context, args []string, getenv func(string) string, logger *slog.Logger, ready func(addr string)) error {
-	cfg, err := loadConfig(args, getenv, os.Stderr)
+// newLogger builds the process logger: JSON for machines (the default; one
+// object per line for Loki and friends), text for a terminal. Wrapped in
+// logctx, so every line logged with a request's context names the request.
+func newLogger(w io.Writer, format string, level slog.Level) *slog.Logger {
+	opts := &slog.HandlerOptions{Level: level}
+	var h slog.Handler = slog.NewJSONHandler(w, opts)
+	if format == "text" {
+		h = slog.NewTextHandler(w, opts)
+	}
+	return slog.New(logctx.NewHandler(h))
+}
+
+// run serves until ctx is done, then shuts down gracefully. Logs go to
+// logOut. ready, if not nil, receives the listening address (tests listen
+// on ":0").
+func run(ctx context.Context, args []string, getenv func(string) string, logOut io.Writer, ready func(addr string)) error {
+	cfg, err := loadConfig(args, getenv, logOut)
 	if err != nil {
 		return err
 	}
+	logger := newLogger(logOut, cfg.logFormat, cfg.logLevel)
 	provider, err := newProvider(cfg)
 	if err != nil {
 		return err
@@ -115,7 +201,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, logger 
 		Keys:         st,
 		Billing:      &billing.Service{Prices: pricing.Default, Store: st, Logger: logger},
 		History:      st,
-		Health:       st.Ping,
+		Ready:        st.Ping,
 		DefaultModel: cfg.model,
 		Logger:       logger,
 	}
@@ -149,6 +235,16 @@ func run(ctx context.Context, args []string, getenv func(string) string, logger 
 	case err := <-serveErr:
 		return err // Serve never returns nil; this is a real failure
 	case <-ctx.Done():
+	}
+
+	// Drain first: /readyz fails, the load balancer notices within a probe
+	// interval and stops routing here, while the listener still accepts
+	// whatever was already on its way. Without the delay those requests
+	// would hit a closed port.
+	api.Drain()
+	if cfg.drainDelay > 0 {
+		logger.Info("draining", "delay", cfg.drainDelay.String())
+		time.Sleep(cfg.drainDelay)
 	}
 
 	// Shutdown closes the listener, then waits for active requests to

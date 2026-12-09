@@ -43,7 +43,9 @@ type Service struct {
 	// Store reads spend and writes the request log. nil: nothing is
 	// logged, and clients with a budget are refused, since their budget
 	// can't be checked.
-	Store  Store
+	Store Store
+	// Logger should be wrapped in a logctx.Handler: lines are logged with
+	// the request's context, which carries the request ID.
 	Logger *slog.Logger
 	// Now is the clock; nil = time.Now.
 	Now func() time.Time
@@ -174,7 +176,7 @@ func (s *Service) Record(ctx context.Context, r Request) {
 		Duration:     r.Duration,
 	})
 	if err != nil {
-		s.logger().ErrorContext(ctx, "request log insert failed", "request_id", r.RequestID, "err", err)
+		s.logger().ErrorContext(ctx, "request log insert failed", "err", err)
 	}
 }
 
@@ -193,7 +195,7 @@ func (s *Service) Cost(ctx context.Context, r Request) int64 {
 	c, ok := s.Prices.Cost(r.Requested, r.Usage)
 	if !ok && r.Usage != (gateway.Usage{}) {
 		s.logger().ErrorContext(ctx, "request not billed: no price for the model",
-			"request_id", r.RequestID, "answered", r.Model, "requested", r.Requested)
+			"answered", r.Model, "requested", r.Requested)
 	}
 	return c
 }
